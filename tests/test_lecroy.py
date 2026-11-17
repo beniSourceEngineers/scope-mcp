@@ -1,0 +1,653 @@
+"""Unit tests for the Teledyne LeCroy MAUI driver (no hardware: scripted transport)."""
+
+from __future__ import annotations
+
+import re
+import struct
+
+import pytest
+
+from fake_transport import FakeTransport
+from scopemcp import connect
+from scopemcp.base import ScopeError, UnsupportedFeature
+from scopemcp.drivers.lecroy import LeCroyScope, parse_wavedesc
+from scopemcp.models import (
+    AcquisitionConfig,
+    AcquisitionMode,
+    ChannelConfig,
+    Coupling,
+    ImageFormat,
+    MeasurementType,
+    PulseCondition,
+    RunState,
+    Termination,
+    TimebaseConfig,
+    TriggerConfig,
+    TriggerCoupling,
+    TriggerMode,
+    TriggerSlope,
+    TriggerType,
+)
+
+IDN = "LECROY,WAVESURFER4104HD,LCRY1234N56789,9.6.0"
+
+_VBS_SET = re.compile(r"VBS 'app\.(\S+) = (.*)'")
+_VBS_GET = re.compile(r"VBS\? 'return=app\.(.+)'")
+
+
+def _parse_literal(text: str) -> str:
+    if text.startswith('"') and text.endswith('"'):
+        return text[1:-1].replace('""', '"')
+    return {"True": "-1", "False": "0"}.get(text, text)
+
+
+class MauiFake(FakeTransport):
+    """FakeTransport that keeps an app.* property store, like a MAUI scope would.
+
+    ``VBS 'app.X = v'`` writes update ``state["X"]``; ``VBS? 'return=app.X'`` reads it
+    (replies are prefixed with "VBS " to check the driver strips it).
+    """
+
+    def __init__(self, idn: str = IDN, state: dict | None = None, answers=None):
+        super().__init__(idn, {"INR?": "0", "CMR?": "0", "EXR?": "0", **(answers or {})})
+        self.state: dict[str, str] = {
+            "WaitUntilIdle(5)": "-1",
+            "WaitUntilIdle(10)": "-1",
+            **(state or {}),
+        }
+
+    def write(self, cmd: str) -> None:
+        super().write(cmd)
+        m = _VBS_SET.fullmatch(cmd)
+        if m:
+            self.state[m.group(1)] = _parse_literal(m.group(2))
+
+    def query(self, cmd: str) -> str:
+        m = _VBS_GET.fullmatch(cmd)
+        if m:
+            self.log.append(cmd)
+            key = m.group(1)
+            if key not in self.state:
+                raise KeyError(f"MauiFake: app.{key} not set")
+            return "VBS " + self.state[key]
+        return super().query(cmd)
+
+    def vbs_writes(self) -> list[str]:
+        return [c for c in self.log if c.startswith("VBS '")]
+
+
+def make(state=None, answers=None, idn=IDN):
+    t = MauiFake(idn, state, answers)
+    return LeCroyScope(t, idn=idn), t
+
+
+# ----------------------------------------------------------------- identity / init
+
+
+def test_init_sends_comm_header_off_first():
+    t = MauiFake()
+    LeCroyScope(t)
+    assert t.log[0] == "COMM_HEADER OFF"
+    assert t.log[1] == "*IDN?"
+
+
+@pytest.mark.parametrize(
+    "model,n",
+    [
+        ("WAVESURFER4104HD", 4),
+        ("HDO6104B", 4),
+        ("HDO8108A", 8),
+        ("WAVERUNNER9254", 4),
+        ("HDO4022A", 2),
+        ("WAVEPRO804HD", 4),
+        ("WAVERUNNER8208HD", 8),
+        ("MDA810A", 8),
+        ("SDA813ZI-A", 4),
+        ("SOMETHING", 4),
+    ],
+)
+def test_channel_count(model, n):
+    s, _ = make(idn=f"LECROY,{model},X,9.6.0")
+    assert s.num_channels == n
+
+
+def test_factory_autodetects_lecroy():
+    t = MauiFake()
+    s = connect("TCPIP0::1.2.3.4::inst0::INSTR", transport=t)
+    assert isinstance(s, LeCroyScope)
+    info = s.info()
+    assert (info.vendor, info.model, info.driver) == ("LECROY", "WAVESURFER4104HD", "lecroy")
+    assert info.analog_channels == 4
+    assert "COMM_HEADER OFF" in t.log
+
+
+def test_idn_with_header_is_cleaned():
+    t = MauiFake()
+    s = LeCroyScope(t, idn="*IDN LECROY,HDO6104B,SN1,9.6.0")
+    assert s.info().vendor == "LECROY"
+    assert s.info().model == "HDO6104B"
+
+
+# ----------------------------------------------------------------- channels
+
+
+def test_configure_channel_writes_only_given_fields():
+    s, t = make(state={"Acquisition.C2.Coupling": "DC1M"})
+    s.configure_channel(2, ChannelConfig(scale=0.5, offset=-0.1, invert=True))
+    assert t.vbs_writes() == [
+        "VBS 'app.Acquisition.C2.VerScale = 0.5'",
+        "VBS 'app.Acquisition.C2.VerOffset = 0.1'",  # MAUI sign is inverted
+        "VBS 'app.Acquisition.C2.Invert = True'",
+    ]
+
+
+@pytest.mark.parametrize(
+    "start,cfg,expected",
+    [
+        ("DC1M", ChannelConfig(coupling=Coupling.DC, termination=Termination.FIFTY), "DC50"),
+        ("DC50", ChannelConfig(coupling=Coupling.AC, termination=Termination.MEG), "AC1M"),
+        ("DC1M", ChannelConfig(termination=Termination.FIFTY), "DC50"),
+        ("AC1M", ChannelConfig(coupling=Coupling.DC), "DC1M"),
+        ("DC50", ChannelConfig(termination=Termination.MEG), "DC1M"),
+        ("DC1M", ChannelConfig(coupling=Coupling.GND), "Gnd"),
+        ("Gnd", ChannelConfig(termination=Termination.FIFTY), "DC50"),
+    ],
+)
+def test_coupling_termination_mapping(start, cfg, expected):
+    s, t = make(state={"Acquisition.C1.Coupling": start})
+    s.configure_channel(1, cfg)
+    assert t.state["Acquisition.C1.Coupling"] == expected
+
+
+def test_ac_50_ohm_unsupported():
+    s, _ = make(state={"Acquisition.C1.Coupling": "DC50"})
+    with pytest.raises(UnsupportedFeature):
+        s.configure_channel(1, ChannelConfig(coupling=Coupling.AC, termination=Termination.FIFTY))
+    # AC alone on a 50 Ohm input keeps 50 Ohm -> also impossible
+    with pytest.raises(UnsupportedFeature):
+        s.configure_channel(1, ChannelConfig(coupling=Coupling.AC))
+
+
+def test_bandwidth_and_probe_and_enable():
+    s, t = make()
+    s.configure_channel(
+        3, ChannelConfig(enabled=True, bandwidth_limit=20e6, probe_attenuation=10)
+    )
+    assert t.state["Acquisition.C3.View"] == "-1"
+    assert t.state["Acquisition.C3.BandwidthLimit"] == "20MHz"
+    assert t.state["Acquisition.C3.ProbeAttenuation"] == "10"
+    s.configure_channel(3, ChannelConfig(bandwidth_limit=0))
+    assert t.state["Acquisition.C3.BandwidthLimit"] == "Full"
+    with pytest.raises(ScopeError):
+        s.configure_channel(3, ChannelConfig(bandwidth_limit=123e6))
+
+
+def test_label():
+    s, t = make()
+    s.set_channel_label(1, 'V"BUS')
+    assert "VBS 'app.Acquisition.C1.LabelsText = \"V\"\"BUS\"'" in t.log
+    assert t.state["Acquisition.C1.LabelsText"] == 'V"BUS'
+    assert t.state["Acquisition.C1.ViewLabels"] == "-1"
+    with pytest.raises(ScopeError):
+        s.set_channel_label(1, "it's")
+
+
+def test_position_converts_to_offset():
+    s, t = make(state={"Acquisition.C1.VerScale": "0.2"})
+    s.configure_channel(1, ChannelConfig(position=2))
+    assert float(t.state["Acquisition.C1.VerOffset"]) == pytest.approx(0.4)
+    with pytest.raises(ScopeError):
+        s.configure_channel(1, ChannelConfig(position=1, offset=0.1))
+
+
+def test_get_channel_readback():
+    s, t = make(
+        state={
+            "Acquisition.C2.View": "-1",
+            "Acquisition.C2.LabelsText": "VBUS",
+            "Acquisition.C2.VerScale": "0.5",
+            "Acquisition.C2.VerOffset": "-1",
+            "Acquisition.C2.Coupling": "DC50",
+            "Acquisition.C2.BandwidthLimit": "200MHz",
+            "Acquisition.C2.ProbeAttenuation": "10",
+            "Acquisition.C2.Invert": "0",
+        }
+    )
+    c = s.get_channel(2)
+    assert c == ChannelConfig(
+        enabled=True,
+        label="VBUS",
+        scale=0.5,
+        offset=1.0,
+        position=-2.0,
+        coupling=Coupling.DC,
+        termination=Termination.FIFTY,
+        bandwidth_limit=200e6,
+        probe_attenuation=10.0,
+        invert=False,
+    )
+    t.state["Acquisition.C2.Coupling"] = "Gnd"
+    t.state["Acquisition.C2.BandwidthLimit"] = "Full"
+    c = s.get_channel(2)
+    assert (c.coupling, c.termination, c.bandwidth_limit) == (Coupling.GND, None, 0.0)
+
+
+def test_channel_roundtrip():
+    s, _ = make(state={"Acquisition.C1.Coupling": "DC1M"})
+    cfg = ChannelConfig(
+        enabled=True, label="CLK", scale=0.1, offset=0.05, coupling=Coupling.AC,
+        termination=Termination.MEG, bandwidth_limit=20e6, probe_attenuation=10, invert=True,
+    )
+    s.configure_channel(1, cfg)
+    back = s.get_channel(1)
+    assert back.model_dump(exclude={"position"}) == cfg.model_dump(exclude={"position"})
+
+
+def test_channel_out_of_range():
+    s, _ = make()
+    with pytest.raises(ScopeError):
+        s.configure_channel(5, ChannelConfig(scale=1))
+
+
+# ----------------------------------------------------------------- trigger
+
+
+def test_trigger_edge_config():
+    s, t = make()
+    s.configure_trigger(
+        TriggerConfig(
+            type=TriggerType.EDGE, source=2, level=1.25, slope=TriggerSlope.FALLING,
+            coupling=TriggerCoupling.HF_REJECT, holdoff=1e-6, mode=TriggerMode.NORMAL,
+        )
+    )
+    assert t.vbs_writes() == [
+        "VBS 'app.Acquisition.Trigger.Type = \"Edge\"'",
+        "VBS 'app.Acquisition.Trigger.Source = \"C2\"'",
+        "VBS 'app.Acquisition.Trigger.C2.Level = 1.25'",
+        "VBS 'app.Acquisition.Trigger.C2.Slope = \"Negative\"'",
+        "VBS 'app.Acquisition.Trigger.C2.Coupling = \"HFREJ\"'",
+        "VBS 'app.Acquisition.Trigger.HoldoffType = \"Time\"'",
+        "VBS 'app.Acquisition.Trigger.HoldoffTime = 1e-06'",
+        "VBS 'app.Acquisition.TriggerMode = \"Normal\"'",
+    ]
+    t.state["Acquisition.Trigger.C2.Coupling"] = "HFREJ"
+    tr = s.get_trigger()
+    assert tr == TriggerConfig(
+        type=TriggerType.EDGE, source=2, level=1.25, slope=TriggerSlope.FALLING,
+        coupling=TriggerCoupling.HF_REJECT, mode=TriggerMode.NORMAL, holdoff=1e-6,
+    )
+
+
+def test_trigger_level_uses_current_source():
+    s, t = make(state={"Acquisition.Trigger.Source": "C3"})
+    s.configure_trigger(TriggerConfig(level=0.5, slope=TriggerSlope.EITHER))
+    assert t.state["Acquisition.Trigger.C3.Level"] == "0.5"
+    assert t.state["Acquisition.Trigger.C3.Slope"] == "Either"
+
+
+def test_trigger_pulse_width_and_holdoff_off():
+    s, t = make()
+    s.configure_trigger(
+        TriggerConfig(
+            type=TriggerType.PULSE_WIDTH, source=1, pulse_condition=PulseCondition.LESS_THAN,
+            pulse_width=50e-9, holdoff=0,
+        )
+    )
+    assert t.state["Acquisition.Trigger.Type"] == "Width"
+    assert t.state["Acquisition.Trigger.Width.Condition"] == "LessThan"
+    assert float(t.state["Acquisition.Trigger.Width.UpperValue"]) == 50e-9
+    assert t.state["Acquisition.Trigger.HoldoffType"] == "Off"
+
+
+def test_trigger_noise_reject_unsupported():
+    s, _ = make()
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(coupling=TriggerCoupling.NOISE_REJECT))
+
+
+def test_force_trigger():
+    s, t = make()
+    s.force_trigger()
+    assert t.log[-1] == "FRTR"
+
+
+# ----------------------------------------------------------------- timebase / acquisition
+
+
+def test_timebase():
+    s, t = make()
+    s.configure_timebase(TimebaseConfig(scale=1e-3, delay=2e-3))
+    assert t.state["Acquisition.Horizontal.HorScale"] == "0.001"
+    assert float(t.state["Acquisition.Horizontal.HorOffset"]) == -2e-3
+    tb = s.get_timebase()
+    assert tb.scale == 1e-3
+    assert tb.delay == pytest.approx(2e-3)
+    assert tb.position == pytest.approx(30.0)
+    s.configure_timebase(TimebaseConfig(position=60))
+    assert float(t.state["Acquisition.Horizontal.HorOffset"]) == pytest.approx(1e-3)
+    with pytest.raises(ScopeError):
+        s.configure_timebase(TimebaseConfig(position=60, delay=0))
+
+
+def test_acquisition_average_mode():
+    s, t = make()
+    s.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.AVERAGE, averages=64))
+    for ch in range(1, 5):
+        assert t.state[f"Acquisition.C{ch}.AverageSweeps"] == "64"
+        assert t.state[f"Acquisition.C{ch}.EnhanceResType"] == "None"
+    t.state["Acquisition.Horizontal.NumPoints"] = "10002"
+    t.state["Acquisition.Horizontal.SamplingRate"] = "5e+09"
+    acq = s.get_acquisition()
+    assert acq == AcquisitionConfig(
+        mode=AcquisitionMode.AVERAGE, averages=64, record_length=10002, sample_rate=5e9
+    )
+    # changing only the count while averaging rewrites the sweeps
+    s.configure_acquisition(AcquisitionConfig(averages=8))
+    assert t.state["Acquisition.C1.AverageSweeps"] == "8"
+    s.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.SAMPLE))
+    assert t.state["Acquisition.C1.AverageSweeps"] == "1"
+    assert s.get_acquisition().mode == AcquisitionMode.SAMPLE
+
+
+def test_acquisition_high_res_record_length_and_peak():
+    s, t = make()
+    s.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.HIGH_RES, record_length=100000))
+    assert t.state["Acquisition.C2.EnhanceResType"] == "1bits"
+    assert t.state["Acquisition.Horizontal.SmartMemory"] == "SetMaximumMemory"
+    assert t.state["Acquisition.Horizontal.MaxSamples"] == "100000"
+    s.configure_acquisition(AcquisitionConfig(sample_rate=1e9))
+    assert t.state["Acquisition.Horizontal.SmartMemory"] == "FixedSampleRate"
+    assert t.state["Acquisition.Horizontal.SamplingRate"] == "1000000000"
+    with pytest.raises(UnsupportedFeature):
+        s.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.PEAK_DETECT))
+    with pytest.raises(ScopeError):
+        s.configure_acquisition(AcquisitionConfig(record_length=1000, sample_rate=1e9))
+
+
+def test_run_stop_single_and_triggered():
+    inr = iter(["0", "0", "1", "0"])
+    s, t = make(
+        state={"Acquisition.TriggerMode": "Normal"},
+        answers={"INR?": lambda _: next(inr)},
+    )
+    s.single()
+    assert t.state["Acquisition.TriggerMode"] == "Single"
+    assert s.get_run_state() == RunState.SINGLE
+    assert s.is_triggered() is False
+    assert s.is_triggered() is True
+    assert s.is_triggered() is True  # latched although INR cleared
+    t.state["Acquisition.TriggerMode"] = "Stopped"
+    assert s.get_run_state() == RunState.STOP
+    s.run()
+    assert t.state["Acquisition.TriggerMode"] == "Normal"  # restored, not forced to Auto
+    s.stop()
+    assert t.state["Acquisition.TriggerMode"] == "Stopped"
+
+
+# ----------------------------------------------------------------- measurements
+
+
+def test_measure_one_shot_uses_reserved_slot():
+    s, t = make(
+        state={
+            "Measure.P8.Out.Result.Value": "1000.5",
+            "Measure.P8.Out.Result.Status": "0",
+        }
+    )
+    r = s.measure(MeasurementType.FREQUENCY, 2)
+    assert r.value == 1000.5 and r.unit == "Hz" and r.source == 2
+    w = t.vbs_writes()
+    assert "VBS 'app.Measure.P8.ParamEngine = \"Freq\"'" in w
+    assert "VBS 'app.Measure.P8.Source1 = \"C2\"'" in w
+    # slot is hidden and emptied afterwards
+    assert t.state["Measure.P8.View"] == "0"
+    assert t.state["Measure.P8.ParamEngine"] == "Null"
+
+
+def test_measure_delay_two_sources():
+    s, t = make(state={"Measure.P8.Out.Result.Value": "1e-9", "Measure.P8.Out.Result.Status": "0"})
+    r = s.measure(MeasurementType.DELAY, 1, 2)
+    assert r.value == 1e-9
+    assert "VBS 'app.Measure.P8.ParamEngine = \"DeltaTimeAtLevel\"'" in t.log
+    assert t.state["Measure.P8.Source2"] == "C2"
+    with pytest.raises(ScopeError):
+        s.measure(MeasurementType.PHASE, 1)
+
+
+@pytest.mark.parametrize(
+    "value,status,desc,expected",
+    [
+        ("", "0", "", None),
+        ("No Data", "0", "", None),
+        ("1.5", "4", "No data available", None),
+        ("1.5", "8", "Insufficient data: no edges", None),
+        ("1.5", "2", "Underflow", 1.5),  # warning only, keep the value
+        ("1.5", "0", "", 1.5),
+    ],
+)
+def test_measure_invalid_returns_none(value, status, desc, expected):
+    s, _ = make(
+        state={
+            "Measure.P8.Out.Result.Value": value,
+            "Measure.P8.Out.Result.Status": status,
+            "Measure.P8.Out.Result.StatusDescription": desc,
+        }
+    )
+    assert s.measure(MeasurementType.RISE_TIME, 1).value == expected
+
+
+def test_measurement_table():
+    state = {f"Measure.P{i}.View": "0" for i in range(1, 9)}
+    state["Measure.P1.View"] = "-1"
+    state["Measure.P1.ParamEngine"] = "Amplitude"
+    s, t = make(state=state)
+    slot = s.add_measurement(MeasurementType.PHASE, 1, 3)
+    assert slot == 2
+    assert t.state["Measure.MeasureMode"] == "MyMeasure"
+    assert t.state["Measure.P2.ParamEngine"] == "Phase"
+    t.state.update(
+        {
+            "Measure.P1.Source1": "C4",
+            "Measure.P1.Out.Result.Value": "2.0",
+            "Measure.P1.Out.Result.Status": "0",
+            "Measure.P2.Out.Result.Value": "90",
+            "Measure.P2.Out.Result.Status": "0",
+        }
+    )
+    for i in (1, 2):
+        for stat, v in (("mean", "1"), ("min", "0.5"), ("max", "1.5"), ("sdev", "0.1"), ("num", "42")):
+            t.state[f"Measure.P{i}.{stat}.Result.Value"] = v
+    res = s.get_measurements()
+    assert [(r.type, r.source, r.source2) for r in res] == [
+        (MeasurementType.AMPLITUDE, 4, None),
+        (MeasurementType.PHASE, 1, 3),
+    ]
+    assert res[1].value == 90 and res[1].unit == "deg"
+    assert (res[1].mean, res[1].minimum, res[1].maximum, res[1].std_dev, res[1].count) == (
+        1.0, 0.5, 1.5, 0.1, 42
+    )
+    s.clear_measurements()
+    assert t.log[-2:] == ["VBS 'app.Measure.ClearAll'", "VBS 'app.Measure.ClearSweeps'"]
+
+
+def test_add_measurement_full():
+    state = {f"Measure.P{i}.View": "-1" for i in range(1, 9)}
+    state.update({f"Measure.P{i}.ParamEngine": "Mean" for i in range(1, 9)})
+    s, _ = make(state=state)
+    with pytest.raises(ScopeError):
+        s.add_measurement(MeasurementType.MEAN, 1)
+
+
+# ----------------------------------------------------------------- waveform
+
+
+def build_wavedesc(raw: list[int], gain: float, voff: float, dx: float, x0: float,
+                   word: bool = True, little: bool = True, sparsing: int = 1) -> bytes:
+    e = "<" if little else ">"
+    d = bytearray(346)
+    d[0:8] = b"WAVEDESC"
+    d[16:30] = b"LECROY_2_3\x00\x00\x00\x00"
+    struct.pack_into(e + "H", d, 32, 1 if word else 0)
+    struct.pack_into(e + "H", d, 34, 1 if little else 0)
+    struct.pack_into(e + "i", d, 36, 346)
+    data = struct.pack(f"{e}{len(raw)}{'h' if word else 'b'}", *raw)
+    struct.pack_into(e + "i", d, 60, len(data))
+    struct.pack_into(e + "i", d, 116, len(raw))
+    struct.pack_into(e + "i", d, 136, sparsing)
+    struct.pack_into(e + "f", d, 156, gain)
+    struct.pack_into(e + "f", d, 160, voff)
+    struct.pack_into(e + "f", d, 176, dx)
+    struct.pack_into(e + "d", d, 180, x0)
+    d[196:197] = b"V"
+    d[244:245] = b"S"
+    return bytes(d) + data
+
+
+@pytest.mark.parametrize("word,little", [(True, True), (False, False), (True, False)])
+def test_parse_wavedesc_scaling(word, little):
+    blob = build_wavedesc([-100, 0, 100], gain=0.01, voff=0.5, dx=1e-9, x0=-5e-6,
+                          word=word, little=little)
+    wd = parse_wavedesc(b"ALL,#9" + b"0" * 9 + blob)  # tolerate a leading prefix
+    assert wd["raw"] == [-100, 0, 100]
+    assert wd["vertical_gain"] == pytest.approx(0.01)
+
+
+def test_get_waveform_scaling():
+    blob = build_wavedesc([-200, 0, 200, 400], gain=0.005, voff=0.25, dx=2e-9, x0=-1e-6)
+    s, t = make(answers={"C1:WAVEFORM? ALL": blob})
+    w = s.get_waveform(1)
+    assert "COMM_FORMAT DEF9,WORD,BIN" in t.log
+    assert "WAVEFORM_SETUP SP,0,NP,0,FP,0,SN,0" in t.log
+    # value = VERTICAL_GAIN * raw - VERTICAL_OFFSET
+    assert w.y == pytest.approx([-1.25, -0.25, 0.75, 1.75])
+    assert w.dx == pytest.approx(2e-9)
+    assert w.x0 == pytest.approx(-1e-6)
+    assert w.unit_y == "V" and w.unit_x == "S"
+
+
+def test_get_waveform_max_points_uses_sparsing():
+    blob = build_wavedesc([1, 2, 3], gain=1.0, voff=0.0, dx=1e-9, x0=0.0, sparsing=4)
+    s, t = make(
+        state={"Acquisition.Horizontal.NumPoints": "10"},
+        answers={"C2:WAVEFORM? ALL": blob},
+    )
+    w = s.get_waveform(2, max_points=3)
+    assert "WAVEFORM_SETUP SP,4,NP,3,FP,0,SN,0" in t.log
+    assert w.y == [1.0, 2.0, 3.0]
+    assert w.dx == pytest.approx(4e-9)
+
+
+def test_get_waveform_empty():
+    blob = build_wavedesc([], gain=1.0, voff=0.0, dx=1e-9, x0=0.0)
+    s, _ = make(answers={"C1:WAVEFORM? ALL": blob})
+    with pytest.raises(ScopeError):
+        s.get_waveform(1)
+
+
+# ----------------------------------------------------------------- screenshot
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+class NoRawFake(MauiFake):
+    """A transport without the optional read_raw() extension."""
+
+    read_raw = None
+
+
+def test_screenshot_with_read_raw():
+    t = MauiFake(answers={"SCREEN_DUMP": PNG})
+    t.resource = "USB0::0x05FF::0x1023::LCRY::INSTR"
+    s = LeCroyScope(t, idn=IDN)
+    assert s.screenshot() == PNG
+    assert t.log[-3:] == [
+        "HARDCOPY_SETUP DEV,PNG,FORMAT,LANDSCAPE,BCKG,BLACK,DEST,REMOTE,PORT,USB,AREA,DSOWINDOW",
+        "SCREEN_DUMP",
+        "<read_raw>",
+    ]
+
+
+def test_screenshot_fallback_query_binary_and_format():
+    jpg = b"\xff\xd8\xff\xe0JFIF"
+    t = NoRawFake(answers={"SCREEN_DUMP": b"junk" + jpg})
+    s = LeCroyScope(t, idn=IDN)
+    assert s.screenshot(ImageFormat.JPG) == jpg
+    assert "DEV,JPEG," in t.log[-2] and "PORT,NET" in t.log[-2]
+    s2, _ = make(answers={"SCREEN_DUMP": b"not an image"})
+    with pytest.raises(ScopeError):
+        s2.screenshot()
+
+
+def test_save_screenshot(tmp_path):
+    s, _ = make(answers={"SCREEN_DUMP": PNG})
+    p = s.save_screenshot(tmp_path / "shot.png")
+    assert p.read_bytes() == PNG
+
+
+# ----------------------------------------------------------------- setups / errors
+
+
+def test_setup_get_set(tmp_path):
+    panel = b"' XStreamDSO ConfigurationVBScript ...\r\nSet XStreamDSO = CreateObject(\"LeCroy.XStreamDSO\")\r\n"
+    s, t = make(answers={"PANEL_SETUP?": panel})
+    assert s.get_setup() == panel
+    p = s.save_setup_file(tmp_path / "x.lss")
+    s.load_setup_file(p)
+    n = str(len(panel))
+    assert f"PANEL_SETUP #{len(n)}{n}" + panel.decode("latin-1") in t.log
+    assert t.log[-1] == "*OPC?"  # waits for the recall to finish
+    with pytest.raises(ScopeError):
+        s.set_setup(b"")
+
+
+def test_setup_slots():
+    s, t = make()
+    s.save_setup_slot(3)
+    s.recall_setup_slot(3)
+    assert "*SAV 3" in t.log and "*RCL 3" in t.log
+    with pytest.raises(ScopeError):
+        s.save_setup_slot(0)
+
+
+def test_reset_autoset_wait():
+    s, t = make()
+    s.reset()
+    s.autoset()
+    assert "*RST" in t.log
+    assert "VBS 'app.AutoSetup'" in t.log
+    t.state["WaitUntilIdle(1)"] = "0"
+    s.wait_complete(1)  # waiting for a trigger is not an error
+
+
+def test_timebase_readback_roundtrip():
+    s, t = make()
+    s.configure_timebase(TimebaseConfig(scale=1e-6, delay=2e-6))
+    tb = s.get_timebase()
+    s.configure_timebase(tb)  # read-back config (position + delay) must be accepted
+    assert abs(s.get_timebase().delay - 2e-6) < 1e-12
+    with pytest.raises(ScopeError):
+        s.configure_timebase(TimebaseConfig(scale=1e-6, position=50, delay=2e-6))
+
+
+def test_get_errors():
+    s, _ = make(answers={"CMR?": "1", "EXR?": "25"})
+    assert s.get_errors() == [
+        "CMR 1: unrecognized command/query header",
+        "EXR 25: parameter error",
+    ]
+    s2, _ = make()
+    assert s2.get_errors() == []
+
+
+def test_wait_complete_restores_transport_timeout():
+    class T(MauiFake):
+        timeout = 42.0
+
+        def set_timeout(self, seconds):
+            self.timeouts = getattr(self, "timeouts", []) + [seconds]
+
+    t = T()
+    s = LeCroyScope(t, idn=IDN)
+    s.wait_complete(10)
+    assert t.timeouts == [12.0, 42.0]

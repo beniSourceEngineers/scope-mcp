@@ -1,0 +1,106 @@
+# scopemcp
+
+One Python API, and one MCP server, for oscilloscopes from different vendors.
+Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000; DPO/MSO5000 and DPO7000 are not supported yet) and
+**Teledyne LeCroy** (MAUI scopes: WaveSurfer, HDO, WaveRunner, WavePro), plus a
+**simulator** for trying things without hardware.
+
+Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over LAN: set the scope to
+"LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet.
+
+## Install
+
+```bash
+pip install -e .                 # API only (pyvisa + pydantic)
+pip install -e ".[mcp]"          # + MCP server
+pip install -e ".[pyvisa-py]"    # pure-Python VISA backend if no NI-VISA / Keysight / TekVISA is installed
+```
+
+## Python API
+
+```python
+from scopemcp import connect
+from scopemcp.models import *
+
+with connect("TCPIP0::192.168.1.50::inst0::INSTR") as scope:   # or "USB0::...::INSTR", "sim://"
+    print(scope.info())
+
+    scope.set_channel_label(1, "VBUS")
+    scope.configure_channel(1, ChannelConfig(enabled=True, scale=1.0, coupling=Coupling.DC,
+                                             termination=Termination.MEG, probe_attenuation=10))
+    scope.configure_timebase(TimebaseConfig(scale=1e-6, position=20))
+    scope.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.AVERAGE, averages=16))
+    scope.configure_trigger(TriggerConfig(type=TriggerType.EDGE, source=1, level=2.5,
+                                          slope=TriggerSlope.RISING, mode=TriggerMode.NORMAL))
+
+    if scope.single_and_wait(timeout=5):
+        print(scope.measure(MeasurementType.RISE_TIME, 1))
+        scope.save_screenshot("shots/vbus_rise.png")
+        wf = scope.get_waveform(1)
+
+    scope.save_setup_file("setups/vbus.set")      # store setup on the PC
+    scope.load_setup_file("setups/vbus.set")      # restore it later (same scope model)
+    scope.save_setup_slot(1); scope.recall_setup_slot(1)   # scope-internal memory
+```
+
+Rules: all values in SI units (V, s, Hz). In every `*Config`, fields left at `None` are not
+touched on the scope. Anything not covered yet: `scope.write(...)` / `scope.query(...)`.
+
+## MCP server
+
+```bash
+scopemcp                                   # stdio
+scopemcp --connect "sim://"                # pre-connect a scope
+```
+
+Claude Desktop / Claude Code config:
+
+```json
+{ "mcpServers": { "scope": { "command": "scopemcp" } } }
+```
+
+Tools: `list_instruments`, `connect_scope`, `disconnect_scope`, `scope_info`, `get_state`,
+`reset_scope`, `autoset`, `configure_channel`, `rename_channel`, `get_channel`,
+`configure_trigger`, `get_trigger`, `configure_timebase`, `configure_acquisition`,
+`acquisition_control` (run/stop/single/force), `measure`, `measure_many`,
+`add_screen_measurement`, `get_screen_measurements`, `clear_screen_measurements`,
+`screenshot` (returns the image, optional save to file), `get_waveform` (optional CSV),
+`save_setup` / `restore_setup` (file or slot), `raw_command`, `get_errors`.
+Several scopes can be open at once via the `name` argument.
+
+## Adding a vendor
+
+Subclass `scopemcp.base.Scope`, implement the abstract methods, and register it:
+
+```python
+from scopemcp import register_driver
+register_driver(lambda idn: idn.startswith("RIGOL"), lambda: MyRigolScope)
+```
+
+## Layout
+
+```
+src/scopemcp/
+  models.py        vendor-neutral configs, enums, results
+  base.py          the API (abstract Scope class)
+  transport.py     VISA + raw socket
+  factory.py       connect() + *IDN? auto-detect
+  drivers/         tektronix.py, lecroy.py, simulated.py
+  mcp_server.py    MCP tools
+tests/             driver tests with a scripted fake transport, MCP tests on the simulator
+```
+
+## Status
+
+The drivers are unit-tested against scripted replies (110 tests), **not yet against real
+instruments**. Tektronix command names were cross-checked against Tektronix's `tm_devices`
+command tables. LeCroy command names come partly from the MAUI automation manual and partly
+from memory; check these first on a real scope (use the XStream Browser on the scope):
+
+- `app.Measure.Px.ParamEngine` names (`Freq` vs `Frequency`, `PkPk`, `Duty`, `DeltaTimeAtLevel`, ...)
+- `app.Measure.Px.mean/min/max/sdev/num.Result.Value` statistics
+- `app.Acquisition.Trigger.Width.Condition / UpperValue / LowerValue`
+- `PANEL_SETUP?` and `SCREEN_DUMP` reply framing
+- sign of `VerOffset` (API `offset` = voltage at screen centre on both vendors)
+
+Quick hardware check: `python -c "from scopemcp import connect; s=connect('<resource>'); print(s.info()); print(s.get_channel(1)); print(s.get_errors())"`

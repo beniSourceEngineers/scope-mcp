@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scopemcp"
+version = "0.1.0"
+description = "One API and MCP server for Tektronix, LeCroy and other oscilloscopes"
+requires-python = ">=3.10"
+dependencies = ["pydantic>=2", "pyvisa>=1.13"]
+
+[project.optional-dependencies]
+pyvisa-py = ["pyvisa-py", "psutil", "zeroconf"]
+usb = ["pyvisa-py", "pyusb", "libusb-package"]
+mcp = ["mcp>=1.2"]
+dev = ["pytest"]
+
+[project.scripts]
+scopemcp = "scopemcp.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
