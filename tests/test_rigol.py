@@ -54,7 +54,11 @@ class RigolSim(FakeTransport):
 
 def make(idn=IDN_DS2000, **answers):
     t = RigolSim(idn, answers)
-    return t, RigolScope(t)
+    s = RigolScope(t)
+    s.busy_settle = 0.0
+    s.command_delay = 0.0
+    s.settle_timeout = 0.0
+    return t, s
 
 
 def block(payload: bytes) -> bytes:
@@ -452,6 +456,7 @@ def test_waveform_scaling_from_preamble():
             ":WAVeform:PREamble?": "0,0,4,1,1.000000e-06,-6.000000e-06,0,4.000000e-02,-25,127",
             ":WAVeform:DATA?": data,
             ":TRIGger:STATus?": "RUN",
+            ":CHANnel2:OFFSet?": "-1.0",  # = yorig (counts) * yinc
         },
     )
     wf = s.get_waveform(2)
@@ -654,3 +659,67 @@ def test_waveform_raw_ds2000_uses_begin_status_end():
         ":WAVeform:END",
     ]
     assert not any(c.startswith(":WAVeform:STARt") for c in w)
+
+
+def test_reset_waits_before_opc(monkeypatch):
+    """DS2302 fw 00.02.01 drops *OPC? sent right after *RST: settle first."""
+    import scopemcp.drivers.rigol as rigol_mod
+
+    t, s = make(idn="RIGOL TECHNOLOGIES,DS2302,DS2A152001017,00.02.01")
+    s.busy_settle = 5.0
+    events = []
+    monkeypatch.setattr(rigol_mod.time, "sleep", lambda d: events.append(("sleep", d, len(t.log))))
+    s.reset()
+    rst = t.log.index("*RST")
+    opc = t.log.index("*OPC?", rst)
+    assert ("sleep", 5.0, rst + 1) in events  # slept after *RST, before *OPC?
+    assert opc == rst + 1
+
+
+def test_ds2000_default_command_delay():
+    t = RigolSim("RIGOL TECHNOLOGIES,DS2302,DS2A152001017,00.02.01", {})
+    assert RigolScope(t).command_delay == pytest.approx(0.1)
+    t2 = RigolSim(IDN_DS1000Z, {})
+    assert RigolScope(t2).command_delay == 0.0
+
+
+def test_waveform_yorigin_in_volts_ds2302():
+    """Real DS2302 fw 00.02.01: YORigin is the offset in volts (20), not counts."""
+    t, s = make(
+        "RIGOL TECHNOLOGIES,DS2302,DS2A152001017,00.02.01",
+        **{
+            ":WAVeform:PREamble?": "0,0,1400,1,1e-08,-7e-06,0,0.4,20,127",
+            ":WAVeform:DATA?": bytes([177, 175, 178]),
+            ":TRIGger:STATus?": "RUN",
+            ":CHANnel1:OFFSet?": "20",
+        },
+    )
+    wf = s.get_waveform(1)
+    assert wf.y == pytest.approx([0.0, -0.8, 0.4])
+
+
+def test_reset_waits_until_state_stable(monkeypatch):
+    import scopemcp.drivers.rigol as rigol_mod
+
+    t, s = make(idn="RIGOL TECHNOLOGIES,DS2302,DS2A152001017,00.02.01")
+    s.settle_timeout = 10.0
+    monkeypatch.setattr(rigol_mod.time, "sleep", lambda d: None)
+    reads = iter(["10", "1", "1", "1", "1", "1", "1"])
+    t.answers[":CHANnel1:PROBe?"] = lambda c: next(reads)
+    t.answers[":CHANnel1:SCALe?"] = "1"
+    t.answers[":CHANnel1:OFFSet?"] = "2"
+    t.answers[":TRIGger:SWEep?"] = "AUTO"
+    s.reset()
+    # 10 (changing) -> 1, 1, 1: three equal snapshots end the wait after 4 polls
+    assert t.log.count(":CHANnel1:PROBe?") == 4
+
+
+def test_raw_write_is_paced(monkeypatch):
+    import scopemcp.drivers.rigol as rigol_mod
+
+    t, s = make()
+    s.command_delay = 0.1
+    sleeps = []
+    monkeypatch.setattr(rigol_mod.time, "sleep", sleeps.append)
+    s.write(":RUN")
+    assert t.log[-1] == ":RUN" and sleeps == [0.1]

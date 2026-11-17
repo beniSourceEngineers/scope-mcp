@@ -91,5 +91,5 @@ def list_resources() -> list[str]:
     try:
         import pyvisa
     except ImportError as exc:
-        raise ScopeError("pyvisa is not installed: pip install pyvisa pyvisa-py") from exc
+        raise ScopeError("pyvisa is not installed: run `uv sync --extra pyvisa-py`") from exc
     return list(pyvisa.ResourceManager().list_resources())

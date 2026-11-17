@@ -62,7 +62,7 @@ class VisaTransport:
             import pyvisa
         except ImportError as exc:  # pragma: no cover - depends on environment
             raise TransportError(
-                "pyvisa is not installed: pip install pyvisa pyvisa-py"
+                "pyvisa is not installed: run `uv sync --extra pyvisa-py`"
             ) from exc
         self.resource = resource
         self.timeout = timeout

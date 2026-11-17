@@ -51,7 +51,10 @@ Conventions and conversions (documented here because Rigol differs from the API)
   the driver uses ``transport.write_raw`` if present, else the VISA/socket handle.
 
 Rigol firmware is sometimes slow to accept back-to-back commands: set
-:attr:`RigolScope.command_delay` (seconds) to sleep after every write.
+:attr:`RigolScope.command_delay` (seconds) to sleep after every write. It defaults to
+0.1 s on DS2000: a DS2302 (fw 00.02.01) dropped writes and query replies without it.
+That firmware also returns ``:WAVeform:PREamble?`` YORigin in volts instead of counts;
+:meth:`RigolScope._yorigin_in_volts` detects this against ``:CHANnel<n>:OFFSet?``.
 """
 
 from __future__ import annotations
@@ -253,6 +256,8 @@ RAW_CHUNK = 250_000
 
 #: seconds after :SINGle during which a STOP status is not trusted (see is_triggered)
 SINGLE_ARM_GRACE = 0.5
+#: pause after every write on DS2000 (verified on a DS2302, fw 00.02.01)
+DS2000_COMMAND_DELAY = 0.1
 
 #: safety limit on :WAVeform:DATA? blocks in one DS2000 RAW read
 DS2000_RAW_MAX_BLOCKS = 10_000
@@ -400,10 +405,18 @@ class RigolScope(Scope):
 
     #: seconds to sleep after every write (some firmware drops back-to-back commands)
     command_delay: float = 0.0
+    #: seconds to wait after *RST / :AUToscale before sending *OPC?. The DS2000 (seen on a
+    #: DS2302, fw 00.02.01) silently drops queries sent while it is resetting, so an
+    #: immediate *OPC? never gets an answer and the read times out.
+    busy_settle: float = 5.0
 
     def __init__(self, transport, idn: Optional[str] = None):
         super().__init__(transport, idn)
         self.family = detect_family(self._model)
+        if self.family == DS2000:
+            # DS2302 fw 00.02.01 silently drops writes and query replies when commands
+            # arrive back to back; 0.1 s between writes was verified on hardware.
+            self.command_delay = DS2000_COMMAND_DELAY
         self._timeout = float(getattr(transport, "timeout", 10.0))
         # measurements added with add_measurement: Rigol cannot list the screen table
         self._screen_meas: list[tuple[MeasurementType, int, Optional[int]]] = []
@@ -444,13 +457,41 @@ class RigolScope(Scope):
 
     # ------------------------------------------------------------------ general
 
+    def write(self, cmd: str) -> None:
+        """Raw passthrough, paced like the driver's own writes (see command_delay)."""
+        self._w(cmd)
+
+    #: probes compared by :meth:`_wait_settled`
+    _SETTLE_PROBES = (":CHANnel1:PROBe?", ":CHANnel1:SCALe?", ":CHANnel1:OFFSet?", ":TRIGger:SWEep?")
+    #: max seconds :meth:`_wait_settled` waits for the state to stop changing
+    settle_timeout: float = 10.0
+
+    def _wait_settled(self) -> None:
+        """After *RST / setup restore the DS2302 (fw 00.02.01) keeps changing its state for
+        a few seconds after *OPC? already answered (probe ratio and offset were seen to flip).
+        Poll a few settings until three reads in a row agree, or settle_timeout expires."""
+        if self.family != DS2000 or self.settle_timeout <= 0:
+            return
+        deadline = time.monotonic() + self.settle_timeout
+        last, same = None, 0
+        while time.monotonic() < deadline:
+            snap = tuple(self._q(q) for q in self._SETTLE_PROBES)
+            same = same + 1 if snap == last else 0
+            if same >= 2:
+                return
+            last = snap
+            time.sleep(0.5)
+
     def reset(self) -> None:
         self._w("*RST")
+        time.sleep(self.busy_settle)
         self.wait_complete(30.0)
+        self._wait_settled()
         self._screen_meas.clear()
 
     def autoset(self) -> None:
         self._w(":AUToscale")
+        time.sleep(self.busy_settle)
         self.wait_complete(30.0)
 
     def wait_complete(self, timeout: float = 10.0) -> None:
@@ -925,9 +966,24 @@ class RigolScope(Scope):
             step = math.ceil(n / max_points)
             data = data[::step]
         yinc, yorig, yref = pre["yinc"], pre["yorig"], pre["yref"]
-        y = [(b - yorig - yref) * yinc for b in data]
+        if self._yorigin_in_volts(channel, yorig, yinc):
+            y = [(b - yref) * yinc - yorig for b in data]
+        else:
+            y = [(b - yorig - yref) * yinc for b in data]
         x0 = pre["xorig"] - pre["xref"] * pre["xinc"]
         return Waveform(channel=channel, x0=x0, dx=pre["xinc"] * step, y=y)
+
+    def _yorigin_in_volts(self, channel: int, yorig: float, yinc: float) -> bool:
+        """The programming guides define YORigin in ADC counts (= OFFSet / YINCrement), but
+        DS2000 firmware 00.02.01 (DS2302) returns the channel offset in volts. Decide by
+        comparing both readings with the channel's actual :OFFSet."""
+        if yorig == 0 or not yinc:
+            return False  # both formulas agree
+        try:
+            off = float(self._q(f":CHANnel{channel}:OFFSet?"))
+        except ValueError:
+            return False
+        return abs(yorig - off) < abs(yorig * yinc - off)
 
     def _read_raw_ds2000(self, points: int) -> bytes:
         """DS2000 internal-memory read (DS2000 guide :WAVeform:DATA?, also sigrok and the
@@ -1000,6 +1056,7 @@ class RigolScope(Scope):
             raise ScopeError("empty setup")
         self._write_binary(":SYSTem:SETup", data)
         self.wait_complete(30.0)
+        self._wait_settled()
 
     def _slot_path(self, slot: int) -> str:
         if self.family != MSO5000:

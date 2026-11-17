@@ -10,15 +10,28 @@ Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over L
 "LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet. Rigol over LAN:
 `TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`.
 
-## Install
+## Setup (uv)
+
+The project is managed with [uv](https://docs.astral.sh/uv/). uv picks the Python version
+from `.python-version` and installs everything into a local `.venv`; nothing goes into your
+system Python.
 
 ```bash
-pip install -e .                 # API only (pyvisa + pydantic)
-pip install -e ".[mcp]"          # + MCP server
-pip install -e ".[pyvisa-py]"    # pure-Python VISA backend if no NI-VISA / Keysight / TekVISA is installed
+uv sync                          # create .venv with all dependencies from uv.lock (incl. pytest)
+uv sync --extra pyvisa-py        # + pure-Python VISA backend, if no NI-VISA / Keysight IO / TekVISA is installed
+uv sync --extra usb              # + USB-TMC via pyvisa-py (needs libusb; on Windows a vendor VISA is easier)
+uv run pytest                    # run the tests
 ```
 
+After changing dependencies: `uv add <package>` (or `uv add --dev <package>`), which updates
+`pyproject.toml` and `uv.lock`. Commit both.
+
 ## Python API
+
+Run your own scripts inside the project environment with `uv run python my_script.py`.
+A complete Rigol example (setup, trigger, single shot, measurements, screenshot, CSV, setup file):
+`uv run python examples/rigol_ds2072.py <ip>:5555` (or `sim://` without a scope).
+
 
 ```python
 from scopemcp import connect
@@ -51,15 +64,26 @@ touched on the scope. Anything not covered yet: `scope.write(...)` / `scope.quer
 ## MCP server
 
 ```bash
-scopemcp                                   # stdio
-scopemcp --connect "sim://"                # pre-connect a scope
+uv run scopemcp                            # stdio
+uv run scopemcp --connect "sim://"         # pre-connect the simulator
+uv run scopemcp --connect "192.168.1.70:5555"   # pre-connect e.g. a Rigol over LAN
 ```
 
-Claude Desktop / Claude Code config:
+Claude Desktop / Claude Code config (use the absolute path of this folder):
 
 ```json
-{ "mcpServers": { "scope": { "command": "scopemcp" } } }
+{
+  "mcpServers": {
+    "scope": {
+      "command": "uv",
+      "args": ["run", "--directory", "D:\\git\\scope-mcp", "scopemcp"]
+    }
+  }
+}
 ```
+
+For Claude Code you can instead run, from this folder:
+`claude mcp add scope -- uv run --directory "D:\git\scope-mcp" scopemcp`
 
 Tools: `list_instruments`, `connect_scope`, `disconnect_scope`, `scope_info`, `get_state`,
 `reset_scope`, `autoset`, `configure_channel`, `rename_channel`, `get_channel`,
@@ -115,4 +139,4 @@ memory; check on a real scope:
   `RRDelay`/`RRPHase`, setup slots via `:SAVE:SETup`/`:LOAD:SETup C:/...`
 - `:SYSTem:SETup <block>` restore (binary write) and RAW waveform chunking on DS2000
 
-Quick hardware check: `python -c "from scopemcp import connect; s=connect('<resource>'); print(s.info()); print(s.get_channel(1)); print(s.get_errors())"`
+Quick hardware check: `uv run python -c "from scopemcp import connect; s=connect('<resource>'); print(s.info()); print(s.get_channel(1)); print(s.get_errors())"`
