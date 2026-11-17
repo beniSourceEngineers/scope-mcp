@@ -101,6 +101,10 @@ class VisaTransport:
         finally:
             self._inst.read_termination = rt
 
+    def write_raw(self, data: bytes) -> None:
+        """Send raw bytes (e.g. a command with a binary IEEE block), no termination added."""
+        self._inst.write_raw(data)
+
     def set_timeout(self, seconds: float) -> None:
         self.timeout = seconds
         self._inst.timeout = int(seconds * 1000)
@@ -211,6 +215,10 @@ class SocketTransport:
         finally:
             self._sock.settimeout(old)
         return data
+
+    def write_raw(self, data: bytes) -> None:
+        """Send raw bytes (e.g. a command with a binary IEEE block), no termination added."""
+        self._sock.sendall(data)
 
     def set_timeout(self, seconds: float) -> None:
         self.timeout = seconds

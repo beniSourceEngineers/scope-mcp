@@ -2,11 +2,13 @@
 
 One Python API, and one MCP server, for oscilloscopes from different vendors.
 Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000; DPO/MSO5000 and DPO7000 are not supported yet) and
-**Teledyne LeCroy** (MAUI scopes: WaveSurfer, HDO, WaveRunner, WavePro), plus a
+**Teledyne LeCroy** (MAUI scopes: WaveSurfer, HDO, WaveRunner, WavePro),
+**Rigol** (DS2000/DS2000A e.g. DS2072A, DS1000Z/MSO1000Z e.g. DS1054Z, MSO5000/DS7000/MSO8000), plus a
 **simulator** for trying things without hardware.
 
 Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over LAN: set the scope to
-"LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet.
+"LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet. Rigol over LAN:
+`TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`.
 
 ## Install
 
@@ -74,7 +76,7 @@ Subclass `scopemcp.base.Scope`, implement the abstract methods, and register it:
 
 ```python
 from scopemcp import register_driver
-register_driver(lambda idn: idn.startswith("RIGOL"), lambda: MyRigolScope)
+register_driver(lambda idn: idn.startswith("ACME"), lambda: MyAcmeScope)
 ```
 
 ## Layout
@@ -85,14 +87,14 @@ src/scopemcp/
   base.py          the API (abstract Scope class)
   transport.py     VISA + raw socket
   factory.py       connect() + *IDN? auto-detect
-  drivers/         tektronix.py, lecroy.py, simulated.py
+  drivers/         tektronix.py, lecroy.py, rigol.py, simulated.py
   mcp_server.py    MCP tools
 tests/             driver tests with a scripted fake transport, MCP tests on the simulator
 ```
 
 ## Status
 
-The drivers are unit-tested against scripted replies (110 tests), **not yet against real
+The drivers are unit-tested against scripted replies (157 tests), **not yet against real
 instruments**. Tektronix command names were cross-checked against Tektronix's `tm_devices`
 command tables. LeCroy command names come partly from the MAUI automation manual and partly
 from memory; check these first on a real scope (use the XStream Browser on the scope):
@@ -102,5 +104,15 @@ from memory; check these first on a real scope (use the XStream Browser on the s
 - `app.Acquisition.Trigger.Width.Condition / UpperValue / LowerValue`
 - `PANEL_SETUP?` and `SCREEN_DUMP` reply framing
 - sign of `VerOffset` (API `offset` = voltage at screen centre on both vendors)
+
+Rigol commands come from the DS2000E programming guide, the `ds1054z` package, sigrok and
+memory; check on a real scope:
+
+- `:CHANnel<n>:OFFSet` sign (driver sends `-offset`) and `:TIMebase:MAIN:OFFSet` -> position/delay
+- duty cycle / overshoot returned as ratio (driver multiplies by 100)
+- DS2000 `:MEASure:<item>:SAVerage?`-style statistics; DS1000Z/MSO5000 `:MEASure:STATistic:ITEM?`
+- MSO5000 family: `:CHANnel<n>:LABel:CONTent`, `:DISPlay:DATA? PNG`, `:ACQuire:MDEPth 10M`,
+  `RRDelay`/`RRPHase`, setup slots via `:SAVE:SETup`/`:LOAD:SETup C:/...`
+- `:SYSTem:SETup <block>` restore (binary write) and RAW waveform chunking on DS2000
 
 Quick hardware check: `python -c "from scopemcp import connect; s=connect('<resource>'); print(s.info()); print(s.get_channel(1)); print(s.get_errors())"`

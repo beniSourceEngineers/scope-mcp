@@ -28,8 +28,15 @@ def _lecroy():
     return LeCroyScope
 
 
+def _rigol():
+    from .drivers.rigol import RigolScope
+
+    return RigolScope
+
+
 register_driver(lambda idn: idn.startswith("TEKTRONIX"), _tek)
 register_driver(lambda idn: "LECROY" in idn.split(",")[0], _lecroy)
+register_driver(lambda idn: idn.split(",")[0].strip().startswith("RIGOL"), _rigol)
 
 
 def driver_for_idn(idn: str) -> type:
@@ -56,8 +63,9 @@ def connect(
         "TCPIP0::192.168.1.50::hislip0::INSTR"     HiSLIP (Tek 4/5/6 series)
         "192.168.1.50:4000"                        Tektronix raw socket
         "TCPIP0::192.168.1.60::inst0::INSTR"       LeCroy MAUI (VXI-11/LXI mode)
+        "192.168.1.70:5555"                        Rigol raw socket
 
-    ``driver`` forces "tektronix", "lecroy" or "simulated" instead of auto-detect.
+    ``driver`` forces "tektronix", "lecroy", "rigol" or "simulated" instead of auto-detect.
     """
     if resource.startswith("sim://"):
         from .drivers.simulated import SimulatedScope
@@ -69,7 +77,7 @@ def connect(
     try:
         idn = t.query("*IDN?")
         if driver:
-            cls = {"tektronix": _tek, "lecroy": _lecroy}[driver.lower()]()
+            cls = {"tektronix": _tek, "lecroy": _lecroy, "rigol": _rigol}[driver.lower()]()
         else:
             cls = driver_for_idn(idn)
         return cls(t, idn=idn)

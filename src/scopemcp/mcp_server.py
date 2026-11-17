@@ -90,7 +90,7 @@ def list_instruments() -> list[str]:
 
 @_tool
 def connect_scope(
-    resource: str, name: str = "scope", driver: Optional[Literal["tektronix", "lecroy"]] = None
+    resource: str, name: str = "scope", driver: Optional[Literal["tektronix", "lecroy", "rigol"]] = None
 ) -> ScopeInfo:
     """Connect to a scope and auto-detect its driver.
 
