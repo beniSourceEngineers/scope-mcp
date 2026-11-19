@@ -121,6 +121,25 @@ def test_factory_autodetects_lecroy():
     assert "COMM_HEADER OFF" in t.log
 
 
+def test_empty_vbs_reply_is_empty_string():
+    from scopemcp.drivers.lecroy import _strip_reply
+
+    assert _strip_reply("VBS") == ""
+    assert _strip_reply("VBS ") == ""
+    assert _strip_reply('VBS "VBUS"') == "VBUS"
+    s, _ = make(state={"Acquisition.C1.LabelsText": ""})
+    assert s._get("Acquisition.C1.LabelsText") == ""
+
+
+def test_wrong_remote_interface_gives_clear_error():
+    s, t = make()
+    t.answers["re:VBS\\? .*"] = "WARNING : CURRENT REMOTE CONTROL INTERFACE IS TCPIP"
+    t.state.clear()
+    t.query = lambda cmd: FakeTransport.query(t, cmd)
+    with pytest.raises(ScopeError, match="LXI \\(VXI-11\\)"):
+        s.get_channel(1)
+
+
 def test_idn_with_header_is_cleaned():
     t = MauiFake()
     s = LeCroyScope(t, idn="*IDN LECROY,HDO6104B,SN1,9.6.0")
@@ -154,9 +173,55 @@ def test_configure_channel_writes_only_given_fields():
     ],
 )
 def test_coupling_termination_mapping(start, cfg, expected):
-    s, t = make(state={"Acquisition.C1.Coupling": start})
+    s, t = make(state={"Acquisition.C1.Coupling": start,
+                       "Acquisition.C1.Coupling.Range": "DC1M,AC1M,DC50,Gnd"})
     s.configure_channel(1, cfg)
     assert t.state["Acquisition.C1.Coupling"] == expected
+
+
+# With a probe on the input (seen on an HDO6034 with an ADP305) MAUI's Coupling enum is
+# "DC,Gnd,AC"; "AC1M" is silently ignored (EXR? 24), so the plain names must be sent.
+PROBE_RANGE = {"Acquisition.C1.Coupling.Range": "DC,Gnd,AC"}
+
+
+@pytest.mark.parametrize(
+    "start,cfg,expected",
+    [
+        ("DC", ChannelConfig(coupling=Coupling.AC), "AC"),
+        ("DC", ChannelConfig(coupling=Coupling.AC, termination=Termination.MEG), "AC"),
+        ("AC", ChannelConfig(coupling=Coupling.DC, termination=Termination.MEG), "DC"),
+        ("AC", ChannelConfig(coupling=Coupling.GND), "Gnd"),
+        ("Gnd", ChannelConfig(coupling=Coupling.AC), "AC"),
+        ("Gnd", ChannelConfig(coupling=Coupling.DC), "DC"),
+        ("AC", ChannelConfig(termination=Termination.MEG), "AC"),
+    ],
+)
+def test_coupling_with_probe(start, cfg, expected):
+    s, t = make(state={"Acquisition.C1.Coupling": start, **PROBE_RANGE})
+    s.configure_channel(1, cfg)
+    assert t.state["Acquisition.C1.Coupling"] == expected
+
+
+def test_coupling_with_probe_rejects_50_ohm():
+    s, _ = make(state={"Acquisition.C1.Coupling": "DC", **PROBE_RANGE})
+    with pytest.raises(UnsupportedFeature):
+        s.configure_channel(1, ChannelConfig(termination=Termination.FIFTY))
+
+
+@pytest.mark.parametrize("value,expected", [("DC", Coupling.DC), ("AC", Coupling.AC)])
+def test_get_channel_with_probe(value, expected):
+    s, _ = make(state={
+        "Acquisition.C1.Coupling": value,
+        "Acquisition.C1.VerScale": "1",
+        "Acquisition.C1.VerOffset": "0",
+        "Acquisition.C1.BandwidthLimit": "Full",
+        "Acquisition.C1.LabelsText": "",
+        "Acquisition.C1.View": "-1",
+        "Acquisition.C1.ProbeAttenuation": "50",
+        "Acquisition.C1.Invert": "0",
+    })
+    c = s.get_channel(1)
+    assert (c.coupling, c.termination) == (expected, None)
 
 
 def test_ac_50_ohm_unsupported():

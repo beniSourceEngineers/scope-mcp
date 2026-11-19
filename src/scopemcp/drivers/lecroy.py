@@ -69,6 +69,17 @@ CHANNEL_COUPLING_REVERSE: dict[str, tuple[Coupling, Optional[Termination]]] = {
     "AC1M": (Coupling.AC, Termination.MEG),
     "DC50": (Coupling.DC, Termination.FIFTY),
     "GND": (Coupling.GND, None),
+    # with a probe on the input (e.g. ADP305, ProBus active/differential probes) the enum
+    # becomes "DC" / "AC" / "Gnd": the probe fixes the termination
+    "DC": (Coupling.DC, None),
+    "AC": (Coupling.AC, None),
+}
+
+#: Coupling values used while a probe owns the input (Coupling.Range == "DC,Gnd,AC").
+PROBE_COUPLING: dict[Coupling, str] = {
+    Coupling.DC: "DC",
+    Coupling.AC: "AC",
+    Coupling.GND: "Gnd",
 }
 
 #: Bandwidth limit in Hz -> app.Acquisition.Cx.BandwidthLimit. Which values exist
@@ -255,8 +266,22 @@ _WD_MIN_LENGTH = 346
 # --------------------------------------------------------------------------- helpers
 
 
+#: Reply MAUI sends to every query (except *IDN?) when the session's protocol does not
+#: match Utilities > Utilities Setup > Remote, e.g. VXI-11 while the scope is set to TCPIP (VICP).
+_WRONG_INTERFACE = "WARNING : CURRENT REMOTE CONTROL INTERFACE IS"
+
+
 def _strip_reply(reply: str) -> str:
     r = reply.strip()
+    if re.sub(r"\s+", "", r.upper()).startswith(_WRONG_INTERFACE.replace(" ", "")):
+        current = r.rsplit(" ", 1)[-1]
+        raise ScopeError(
+            f"the scope's remote interface is set to {current}, which does not match this "
+            "connection; on the scope set Utilities > Utilities Setup > Remote to "
+            "'LXI (VXI-11)' for TCPIP0::<ip>::inst0::INSTR (or 'USBTMC' for USB)"
+        )
+    if r.upper() == "VBS":  # empty VBS? result ("VBS " with the space stripped by the transport)
+        return ""
     if r[:4].upper() == "VBS ":
         r = r[4:].strip()
     if len(r) >= 2 and r[0] == r[-1] == '"':
@@ -497,11 +522,38 @@ class LeCroyScope(Scope):
             self._set(f"{ch}.LabelsText", config.label)
             self._set(f"{ch}.ViewLabels", bool(config.label))
 
+    def _probe_owns_coupling(self, ch: str, current: str) -> bool:
+        """True if a probe is on the input, so Coupling only takes DC / AC / Gnd.
+
+        Probes such as the ADP305 replace the DC1M/AC1M/DC50 enum with "DC,Gnd,AC"
+        (the probe decides the termination); "AC1M" etc. are then silently rejected.
+        """
+        cur = current.upper()
+        if cur in ("DC", "AC"):
+            return True
+        if cur != "GND":
+            return False
+        # Gnd exists in both enums: ask for the allowed values
+        allowed = {v.strip().upper() for v in self._get(f"{ch}.Coupling.Range").split(",")}
+        return "DC1M" not in allowed and "DC" in allowed
+
     def _coupling_value(self, ch: str, config: ChannelConfig) -> str:
         coupling, term = config.coupling, config.termination
-        if coupling is None or (term is None and coupling != Coupling.GND):
+        if coupling == Coupling.GND:
+            return CHANNEL_COUPLING_GND
+        current = self._get(f"{ch}.Coupling")
+        if self._probe_owns_coupling(ch, current):
+            if term == Termination.FIFTY:
+                raise UnsupportedFeature(
+                    "a probe is connected to this input; its termination is fixed by the "
+                    "probe (choices: DC, AC, Gnd)"
+                )
+            if coupling is None:  # termination-only change: nothing to do with a probe
+                coupling = CHANNEL_COUPLING_REVERSE.get(current.upper(), (Coupling.DC, None))[0]
+            return PROBE_COUPLING[coupling]
+        if coupling is None or term is None:
             cur_c, cur_t = CHANNEL_COUPLING_REVERSE.get(
-                self._get(f"{ch}.Coupling").upper(), (Coupling.DC, Termination.MEG)
+                current.upper(), (Coupling.DC, Termination.MEG)
             )
             if coupling is None:
                 coupling = Coupling.DC if cur_c == Coupling.GND else cur_c

@@ -20,6 +20,7 @@ system Python.
 uv sync                          # create .venv with all dependencies from uv.lock (incl. pytest)
 uv sync --extra pyvisa-py        # + pure-Python VISA backend, if no NI-VISA / Keysight IO / TekVISA is installed
 uv sync --extra usb              # + USB-TMC via pyvisa-py (needs libusb; on Windows a vendor VISA is easier)
+uv sync --extra gui              # + DearPyGui, for examples/lecroy_hdo6034_gui.py
 uv run pytest                    # run the tests
 ```
 
@@ -31,6 +32,13 @@ After changing dependencies: `uv add <package>` (or `uv add --dev <package>`), w
 Run your own scripts inside the project environment with `uv run python my_script.py`.
 A complete Rigol example (setup, trigger, single shot, measurements, screenshot, CSV, setup file):
 `uv run python examples/rigol_ds2072.py <ip>:5555` (or `sim://` without a scope).
+
+GUI example for a LeCroy HDO6034 (DearPyGui): channel and trigger settings, run/stop/single,
+"Get image" which pulls the screen as JPG (or PNG/BMP) and shows it in the window, with
+optional auto-refresh and auto-save to `./out`, and a Harmonics tab (FFT on the PC: THD, H1..Hn,
+spectrum, CSV).
+Run it with:
+`uv run --extra gui python examples/lecroy_hdo6034_gui.py "TCPIP0::<ip>::inst0::INSTR"` (or `sim://`).
 
 
 ```python
@@ -57,6 +65,9 @@ with connect("TCPIP0::192.168.1.50::inst0::INSTR") as scope:   # or "USB0::...::
     scope.load_setup_file("setups/vbus.set")      # restore it later (same scope model)
     scope.save_setup_slot(1); scope.recall_setup_slot(1)   # scope-internal memory
 ```
+
+Harmonics of a captured channel (FFT on the PC, needs numpy: `--extra gui`):
+`from scopemcp.harmonics import analyze_harmonics; analyze_harmonics(scope.get_waveform(1), n_harmonics=20)`
 
 Rules: all values in SI units (V, s, Hz). In every `*Config`, fields left at `None` are not
 touched on the scope. Anything not covered yet: `scope.write(...)` / `scope.query(...)`.
