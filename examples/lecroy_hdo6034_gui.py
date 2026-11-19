@@ -62,6 +62,10 @@ COUPLINGS = {  # MAUI folds the termination into the coupling setting
     "AC 1 MOhm": (Coupling.AC, Termination.MEG),
     "DC 50 Ohm": (Coupling.DC, Termination.FIFTY),
     "GND": (Coupling.GND, None),
+    # with a probe on the input (e.g. ADP305) MAUI only offers DC / AC / Gnd; the probe
+    # fixes the termination. The driver also maps "AC 1 MOhm" to plain AC there.
+    "DC (probe)": (Coupling.DC, None),
+    "AC (probe)": (Coupling.AC, None),
 }
 BW_LIMITS = {"Full (350 MHz)": 0.0, "200 MHz": 200e6, "20 MHz": 20e6}  # HDO6000 choices
 TRIG_TYPES = {"Edge": TriggerType.EDGE, "Width": TriggerType.PULSE_WIDTH}
