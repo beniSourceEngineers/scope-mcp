@@ -257,6 +257,8 @@ _WD_MIN_LENGTH = 346
 
 def _strip_reply(reply: str) -> str:
     r = reply.strip()
+    if r.upper() == "VBS":  # empty VBS? result ("VBS " with the space stripped by the transport)
+        return ""
     if r[:4].upper() == "VBS ":
         r = r[4:].strip()
     if len(r) >= 2 and r[0] == r[-1] == '"':

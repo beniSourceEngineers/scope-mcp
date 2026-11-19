@@ -15,6 +15,9 @@ dependencies = [
 pyvisa-py = ["pyvisa-py", "psutil", "zeroconf"]
 # USB-TMC through pyvisa-py (without a vendor VISA)
 usb = ["pyvisa-py", "pyusb", "libusb-package"]
+gui = [
+    "dearpygui>=2.3.1",
+]
 
 [project.scripts]
 scopemcp = "scopemcp.mcp_server:main"

@@ -20,6 +20,7 @@ system Python.
 uv sync                          # create .venv with all dependencies from uv.lock (incl. pytest)
 uv sync --extra pyvisa-py        # + pure-Python VISA backend, if no NI-VISA / Keysight IO / TekVISA is installed
 uv sync --extra usb              # + USB-TMC via pyvisa-py (needs libusb; on Windows a vendor VISA is easier)
+uv sync --extra gui              # + DearPyGui, for examples/lecroy_hdo6034_gui.py
 uv run pytest                    # run the tests
 ```
 
@@ -31,6 +32,12 @@ After changing dependencies: `uv add <package>` (or `uv add --dev <package>`), w
 Run your own scripts inside the project environment with `uv run python my_script.py`.
 A complete Rigol example (setup, trigger, single shot, measurements, screenshot, CSV, setup file):
 `uv run python examples/rigol_ds2072.py <ip>:5555` (or `sim://` without a scope).
+
+GUI example for a LeCroy HDO6034 (DearPyGui): channel and trigger settings, run/stop/single,
+and "Get image" which pulls the screen as JPG (or PNG/BMP) and shows it in the window, with
+optional auto-refresh and auto-save to `./out`:
+Run it with:
+`uv run --extra gui python examples/lecroy_hdo6034_gui.py "TCPIP0::<ip>::inst0::INSTR"` (or `sim://`).
 
 
 ```python

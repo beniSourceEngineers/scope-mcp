@@ -121,6 +121,16 @@ def test_factory_autodetects_lecroy():
     assert "COMM_HEADER OFF" in t.log
 
 
+def test_empty_vbs_reply_is_empty_string():
+    from scopemcp.drivers.lecroy import _strip_reply
+
+    assert _strip_reply("VBS") == ""
+    assert _strip_reply("VBS ") == ""
+    assert _strip_reply('VBS "VBUS"') == "VBUS"
+    s, _ = make(state={"Acquisition.C1.LabelsText": ""})
+    assert s._get("Acquisition.C1.LabelsText") == ""
+
+
 def test_idn_with_header_is_cleaned():
     t = MauiFake()
     s = LeCroyScope(t, idn="*IDN LECROY,HDO6104B,SN1,9.6.0")
