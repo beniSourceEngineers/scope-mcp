@@ -64,3 +64,22 @@ def test_math_unsupported_on_drivers_without_it():
     s.math_slots = 0
     with pytest.raises(UnsupportedFeature):
         s.get_math(1)
+
+
+
+def test_trigger_source_model_accepts_int_and_names():
+    from pydantic import ValidationError
+
+    assert TriggerConfig(source=2).source == 2
+    assert TriggerConfig(source="line").source == TriggerSource.LINE
+    assert TriggerConfig(source=TriggerSource.EXT).source == TriggerSource.EXT
+    assert TriggerConfig.model_validate({"source": "ext10"}).source == TriggerSource.EXT10
+    for bad in ("foo", 0, -1):
+        with pytest.raises(ValidationError):
+            TriggerConfig(source=bad)
+
+
+def test_sim_line_trigger():
+    s = connect("sim://")
+    s.configure_trigger(TriggerConfig(source="line"))
+    assert s.get_trigger().source == TriggerSource.LINE

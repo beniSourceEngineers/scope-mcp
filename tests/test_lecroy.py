@@ -851,3 +851,56 @@ def test_channel_waveform_has_source():
     blob = build_wavedesc([1], gain=1.0, voff=0.0, dx=1e-9, x0=0.0)
     s, _ = make(answers={"C3:WAVEFORM? ALL": blob})
     assert s.get_waveform(3).source == "C3"
+
+
+# ----------------------------------------------------------------- trigger sources line / ext
+
+
+from scopemcp.models import TriggerSource  # noqa: E402
+
+_SRC_RANGE = {"Acquisition.Trigger.Source.Range": "C1,C2,C3,C4,Ext,Line"}
+
+
+def test_trigger_line_source():
+    s, t = make(state={**_SRC_RANGE, "Acquisition.Trigger.Source": "C1"})
+    s.configure_trigger(TriggerConfig(source=TriggerSource.LINE, slope=TriggerSlope.FALLING))
+    assert t.vbs_writes() == [
+        "VBS 'app.Acquisition.Trigger.Type = \"Edge\"'",
+        "VBS 'app.Acquisition.Trigger.Source = \"Line\"'",
+        "VBS 'app.Acquisition.Trigger.Line.Slope = \"Negative\"'",
+    ]
+    t.state.update({"Acquisition.Trigger.Type": "Edge", "Acquisition.TriggerMode": "Auto",
+                    "Acquisition.Trigger.HoldoffType": "Off"})
+    tr = s.get_trigger()
+    assert tr.source == TriggerSource.LINE and tr.slope == TriggerSlope.FALLING
+    assert tr.level is None and tr.coupling is None
+    s.configure_trigger(tr)  # a read-back config can be applied again
+
+
+@pytest.mark.parametrize("cfg", [
+    TriggerConfig(source="line", level=0.5),
+    TriggerConfig(source="line", coupling=TriggerCoupling.AC),
+    TriggerConfig(source="line", type=TriggerType.PULSE_WIDTH),
+])
+def test_trigger_line_rejects_level_coupling_width(cfg):
+    s, t = make(state=_SRC_RANGE)
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(cfg)
+    assert t.vbs_writes() == []
+
+
+def test_trigger_level_on_current_line_source_rejected():
+    s, _ = make(state={"Acquisition.Trigger.Source": "Line"})
+    with pytest.raises(UnsupportedFeature, match="no level"):
+        s.configure_trigger(TriggerConfig(level=1.0))
+
+
+def test_trigger_ext_source_and_unavailable_ext10():
+    s, t = make(state=_SRC_RANGE)
+    s.configure_trigger(TriggerConfig(source=TriggerSource.EXT, level=0.4,
+                                      coupling=TriggerCoupling.AC))
+    assert t.state["Acquisition.Trigger.Source"] == "Ext"
+    assert t.state["Acquisition.Trigger.Ext.Level"] == "0.4"
+    assert t.state["Acquisition.Trigger.Ext.Coupling"] == "AC"
+    with pytest.raises(UnsupportedFeature, match="ext10"):
+        s.configure_trigger(TriggerConfig(source=TriggerSource.EXT10))

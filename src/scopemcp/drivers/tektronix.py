@@ -46,6 +46,7 @@ from ..models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
     Waveform,
 )
@@ -248,6 +249,27 @@ def _unquote(resp: str) -> str:
 
 def _quote(s: str) -> str:
     return '"' + s.replace('"', "'") + '"'
+
+
+#: TriggerSource -> TRIGger:A:EDGE:SOUrce. From the programmer manuals of both families
+#: (LINE, AUXiliary = Aux In / Ext input); not yet verified on hardware.
+TRIGGER_SOURCES: dict[TriggerSource, str] = {
+    TriggerSource.LINE: "LINE",
+    TriggerSource.EXT: "AUXiliary",
+}
+
+
+def _trigger_source_from(resp: str):
+    """'CH2' -> 2, 'LINE' -> TriggerSource.LINE, 'AUX' / 'EXT' -> TriggerSource.EXT, else None."""
+    ch = _channel_from(resp)
+    if ch is not None:
+        return ch
+    r = resp.strip().strip('"').upper()
+    if r == "LINE":
+        return TriggerSource.LINE
+    if r.startswith("AUX") or r == "EXT":
+        return TriggerSource.EXT
+    return None
 
 
 def _channel_from(resp: str) -> Optional[int]:
@@ -484,8 +506,24 @@ class TektronixScope(Scope):
         return t
 
     def configure_trigger(self, config: TriggerConfig) -> None:
-        if config.source is not None:
+        special = config.source is not None and not isinstance(config.source, int)
+        if config.source is not None and not special:
             self._check_channel(config.source)
+        if special:
+            if config.source not in TRIGGER_SOURCES:
+                raise UnsupportedFeature(
+                    f"trigger source {config.source.value} not supported on Tektronix "
+                    f"(choices: channels, {', '.join(k.value for k in TRIGGER_SOURCES)})"
+                )
+            if config.level is not None:
+                raise UnsupportedFeature(
+                    f"trigger level for source {config.source.value} is not supported by this "
+                    "driver (line has none; for Aux use raw_command TRIGger:A:LEVel:AUXiliary)"
+                )
+            if config.type == TriggerType.PULSE_WIDTH or (
+                config.type is None and self._current_trigger_type() == TriggerType.PULSE_WIDTH
+            ):
+                raise UnsupportedFeature("line / aux trigger sources are supported for edge triggers only")
         tc_map = TRIGGER_COUPLING_MAP[self.family]
         if config.coupling is not None and config.coupling not in tc_map:
             raise UnsupportedFeature(
@@ -517,7 +555,8 @@ class TektronixScope(Scope):
             raise ScopeError("pulse_condition/pulse_width need trigger type pulse_width")
 
         if config.source is not None:
-            self._w(f"TRIGger:A:{sub}:SOUrce CH{config.source}")
+            value = TRIGGER_SOURCES[config.source] if special else f"CH{config.source}"
+            self._w(f"TRIGger:A:{sub}:SOUrce {value}")
         if config.level is not None:
             src = config.source if config.source is not None else self._trigger_source(sub)
             if src is None:
@@ -559,8 +598,8 @@ class TektronixScope(Scope):
     def get_trigger(self) -> TriggerConfig:
         ttype = self._current_trigger_type()
         sub = "PULSEWidth" if ttype == TriggerType.PULSE_WIDTH else "EDGE"
-        src = self._trigger_source(sub)
-        level = _float(self._q(f"TRIGger:A:LEVel:CH{src}?")) if src else None
+        src = _trigger_source_from(self._q(f"TRIGger:A:{sub}:SOUrce?"))
+        level = _float(self._q(f"TRIGger:A:LEVel:CH{src}?")) if isinstance(src, int) else None
         if ttype == TriggerType.PULSE_WIDTH:
             pol = _reverse(PULSE_POLARITY_MAP, self._q("TRIGger:A:PULSEWidth:POLarity?"))
             slope = pol

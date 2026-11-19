@@ -73,3 +73,14 @@ def test_math_tools_on_simulator(tmp_path):
     assert (tmp_path / "f1.csv").read_text().startswith("time_s,volts")
     with pytest.raises(Exception, match="needs|fft|FFT"):
         call("configure_math", slot=2, config={"operation": "fft"})
+
+
+
+def test_configure_trigger_line_via_mcp():
+    import json
+
+    call("connect_scope", resource="sim://")
+    out = json.loads(text(call("configure_trigger", config={"source": "line", "slope": "rising"})))
+    assert out["source"] == "line"
+    out = json.loads(text(call("configure_trigger", config={"source": 3})))
+    assert out["source"] == 3

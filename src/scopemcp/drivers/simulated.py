@@ -158,7 +158,7 @@ class SimulatedScope(Scope):
 
     # trigger
     def configure_trigger(self, config: TriggerConfig) -> None:
-        if config.source is not None:
+        if isinstance(config.source, int):
             self._check_channel(config.source)
         self._trig = _merge(self._trig, config)
         if config.mode == TriggerMode.SINGLE:

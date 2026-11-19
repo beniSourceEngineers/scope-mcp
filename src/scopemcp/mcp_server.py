@@ -194,7 +194,8 @@ def get_channel(channel: int, name: str = "scope") -> ChannelConfig:
 
 @_tool
 def configure_trigger(config: TriggerConfig, name: str = "scope") -> TriggerConfig:
-    """Set up the trigger (edge or pulse width; source channel, level in V, slope, coupling,
+    """Set up the trigger (edge or pulse width; source = channel number or 'line' (AC mains),
+    'ext', 'ext5', 'ext10' where the scope has them; level in V, slope, coupling,
     mode auto/normal/single, holdoff). Returns the trigger setup read back."""
     with _lock:
         s = _get(name)

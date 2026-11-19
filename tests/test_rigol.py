@@ -723,3 +723,30 @@ def test_raw_write_is_paced(monkeypatch):
     monkeypatch.setattr(rigol_mod.time, "sleep", sleeps.append)
     s.write(":RUN")
     assert t.log[-1] == ":RUN" and sleeps == [0.1]
+
+
+
+def test_trigger_line_and_ext_sources_per_family():
+    from scopemcp.models import TriggerSource
+
+    t, s = make(**{":TRIGger:MODE?": "EDGE"})  # DS2000
+    t.log.clear()
+    s.configure_trigger(TriggerConfig(source=TriggerSource.LINE))
+    assert t.writes() == [":TRIGger:EDGe:SOURce AC"]
+    t.state.update({":TRIGGER:EDGE:SOURCE": "AC", ":TRIGGER:EDGE:SLOPE": "POS",
+                    ":TRIGGER:COUPLING": "DC", ":TRIGGER:SWEEP": "AUTO", ":TRIGGER:HOLDOFF": "1e-7"})
+    tr = s.get_trigger()
+    assert tr.source == TriggerSource.LINE and tr.level is None
+    s.configure_trigger(TriggerConfig(source="ext5", level=0.5))
+    assert t.writes()[-2:] == [":TRIGger:EDGe:SOURce EXT5", ":TRIGger:EDGe:LEVel 0.5"]
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(source="line", level=1.0))
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(source="ext10"))
+    # 4-channel DS1000Z: line yes, ext no
+    t4, s4 = make(IDN_DS1000Z,
+                  **{":TRIGger:MODE?": "EDGE"})
+    s4.configure_trigger(TriggerConfig(source="line"))
+    assert t4.writes()[-1] == ":TRIGger:EDGe:SOURce AC"
+    with pytest.raises(UnsupportedFeature, match="no ext"):
+        s4.configure_trigger(TriggerConfig(source="ext"))

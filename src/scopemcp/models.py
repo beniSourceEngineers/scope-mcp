@@ -7,7 +7,7 @@ Fields left as ``None`` in a config mean "do not change this setting".
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Annotated, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -29,6 +29,15 @@ class Termination(str, Enum):
 class TriggerType(str, Enum):
     EDGE = "edge"
     PULSE_WIDTH = "pulse_width"
+
+
+class TriggerSource(str, Enum):
+    """Trigger sources other than an analog channel (which is given as its number)."""
+
+    LINE = "line"  # AC mains
+    EXT = "ext"  # external trigger input (Tektronix: Aux In)
+    EXT5 = "ext5"  # external input / 5 (Rigol DS2000)
+    EXT10 = "ext10"  # external input / 10
 
 
 class TriggerSlope(str, Enum):
@@ -163,7 +172,11 @@ class TriggerConfig(BaseModel):
     """Trigger setup. ``None`` = leave unchanged."""
 
     type: Optional[TriggerType] = None
-    source: Optional[int] = Field(None, ge=1, description="Analog channel number")
+    source: Optional[Union[Annotated[int, Field(ge=1)], TriggerSource]] = Field(
+        None,
+        description="Analog channel number (1, 2, ...) or 'line' (AC mains), 'ext', 'ext5', "
+        "'ext10' (external input, divided). Line is an edge trigger without level/coupling.",
+    )
     level: Optional[float] = Field(None, description="Trigger level in V")
     slope: Optional[TriggerSlope] = None
     coupling: Optional[TriggerCoupling] = None

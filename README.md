@@ -56,6 +56,8 @@ with connect("TCPIP0::192.168.1.50::inst0::INSTR") as scope:   # or "USB0::...::
     scope.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.AVERAGE, averages=16))
     scope.configure_trigger(TriggerConfig(type=TriggerType.EDGE, source=1, level=2.5,
                                           slope=TriggerSlope.RISING, mode=TriggerMode.NORMAL))
+    # or on the mains: TriggerConfig(source=TriggerSource.LINE, slope=TriggerSlope.RISING)
+    # (source also takes "ext"; Rigol DS2000 "ext5"; whatever the scope offers)
 
     if scope.single_and_wait(timeout=5):
         print(scope.measure(MeasurementType.RISE_TIME, 1))

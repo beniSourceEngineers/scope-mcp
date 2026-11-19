@@ -2,7 +2,7 @@
 
 Tabs on the left:
     Channels   C1..C4: on/off, label, V/div, offset, coupling/termination, BW limit, probe, invert
-    Trigger    type, source, level, slope, coupling, mode, holdoff, pulse width + timebase,
+    Trigger    type, source (C1..C4, Line = mains, Ext), level, slope, coupling, mode, holdoff, pulse width + timebase,
                Run / Stop / Single / Force
     Math       F1..F8: A+B, A-B, A*B, A/B, -A, |A|, integral, derivative, average, rescale, FFT ...
     Harmonics  FFT of a channel or math trace: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
@@ -54,6 +54,7 @@ from scopemcp.models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
 )
 
@@ -74,6 +75,8 @@ COUPLINGS = {  # MAUI folds the termination into the coupling setting
     "AC (probe)": (Coupling.AC, None),
 }
 BW_LIMITS = {"Full (350 MHz)": 0.0, "200 MHz": 200e6, "20 MHz": 20e6}  # HDO6000 choices
+TRIG_SOURCES = {**{f"C{c}": c for c in range(1, CHANNELS + 1)},
+                "Line": TriggerSource.LINE, "Ext": TriggerSource.EXT}
 TRIG_TYPES = {"Edge": TriggerType.EDGE, "Width": TriggerType.PULSE_WIDTH}
 SLOPES = {"Rising": TriggerSlope.RISING, "Falling": TriggerSlope.FALLING, "Either": TriggerSlope.EITHER}
 TRIG_COUPLINGS = {
@@ -293,13 +296,15 @@ def _channel_theme(ch: int) -> int:
 
 # Trigger + timebase -------------------------------------------------------------------
 def apply_trigger() -> None:
+    source = TRIG_SOURCES[dpg.get_value("t_source")]
+    line = source == TriggerSource.LINE  # mains: edge only, no level / coupling
     try:
         cfg = TriggerConfig(
             type=TRIG_TYPES[dpg.get_value("t_type")],
-            source=int(dpg.get_value("t_source")[1:]),
-            level=parse_si(dpg.get_value("t_level")),
+            source=source,
+            level=None if line else parse_si(dpg.get_value("t_level")),
             slope=SLOPES[dpg.get_value("t_slope")],
-            coupling=TRIG_COUPLINGS[dpg.get_value("t_coupling")],
+            coupling=None if line else TRIG_COUPLINGS[dpg.get_value("t_coupling")],
             holdoff=parse_si(dpg.get_value("t_holdoff")),
             mode=TRIG_MODES[dpg.get_value("t_mode")],
         )
@@ -331,7 +336,7 @@ def read_trigger() -> None:
         if trg.type is not None:
             dpg.set_value("t_type", _key_for(TRIG_TYPES, trg.type, "Edge"))
         if trg.source is not None:
-            dpg.set_value("t_source", f"C{trg.source}")
+            dpg.set_value("t_source", _key_for(TRIG_SOURCES, trg.source, "C1"))
         dpg.set_value("t_level", fmt_si(trg.level))
         if trg.slope is not None:
             dpg.set_value("t_slope", _key_for(SLOPES, trg.slope, "Rising"))
@@ -351,8 +356,12 @@ def read_trigger() -> None:
 
 
 def _show_width_fields(*_) -> None:
-    show = dpg.get_value("t_type") == "Width"
-    dpg.configure_item("t_width_group", show=show)
+    line = dpg.get_value("t_source") == "Line"
+    if line:
+        dpg.set_value("t_type", "Edge")  # the line trigger is an edge trigger only
+    dpg.configure_item("t_width_group", show=dpg.get_value("t_type") == "Width")
+    dpg.configure_item("t_level", show=not line)
+    dpg.configure_item("t_coupling", show=not line)
 
 
 def run_control(what: str) -> None:
@@ -368,8 +377,8 @@ def run_control(what: str) -> None:
 def build_trigger() -> None:
     dpg.add_combo(list(TRIG_TYPES), label="Type", tag="t_type", default_value="Edge",
                   width=140, callback=_show_width_fields)
-    dpg.add_combo([f"C{c}" for c in range(1, CHANNELS + 1)], label="Source", tag="t_source",
-                  default_value="C1", width=140)
+    dpg.add_combo(list(TRIG_SOURCES), label="Source", tag="t_source",
+                  default_value="C1", width=140, callback=_show_width_fields)
     dpg.add_input_text(label="Level [V]", tag="t_level", width=140, hint="e.g. 1.65")
     dpg.add_combo(list(SLOPES), label="Slope", tag="t_slope", default_value="Rising", width=140)
     dpg.add_combo(list(TRIG_COUPLINGS), label="Coupling", tag="t_coupling",

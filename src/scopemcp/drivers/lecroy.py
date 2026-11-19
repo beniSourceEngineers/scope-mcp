@@ -48,6 +48,7 @@ from ..models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
     TWO_SOURCE_MATH,
     Waveform,
@@ -119,6 +120,17 @@ TRIGGER_SLOPES: dict[TriggerSlope, str] = {
     TriggerSlope.FALLING: "Negative",
     TriggerSlope.EITHER: "Either",
 }
+
+#: TriggerSource -> app.Acquisition.Trigger.Source. An HDO6034 (MAUI 11.6) offers
+#: C1..C4, Ext, Line (Trigger.Source.Range); the Ext/10 name is unverified, so every
+#: non-channel source is checked against Source.Range before it is set.
+TRIGGER_SOURCES: dict[TriggerSource, str] = {
+    TriggerSource.LINE: "Line",
+    TriggerSource.EXT: "Ext",
+    TriggerSource.EXT10: "ExtDivide10",
+}
+TRIGGER_SOURCES_REVERSE: dict[str, TriggerSource] = {v.upper(): k for k, v in TRIGGER_SOURCES.items()}
+TRIGGER_SOURCES_REVERSE["EXT10"] = TriggerSource.EXT10
 
 #: app.Acquisition.Trigger.<src>.Coupling. Noise reject is not a coupling on MAUI.
 TRIGGER_COUPLINGS: dict[TriggerCoupling, str] = {
@@ -643,28 +655,53 @@ class LeCroyScope(Scope):
     def _trigger_source_name(self) -> str:
         return self._get("Acquisition.Trigger.Source") or "C1"
 
+    def _trigger_source_value(self, source) -> str:
+        """API trigger source -> app.Acquisition.Trigger.Source value."""
+        if isinstance(source, int):
+            self._check_channel(source)
+            return self._src(source)
+        name = TRIGGER_SOURCES.get(source)
+        if name is not None:
+            allowed = {v.strip().upper() for v in self._get("Acquisition.Trigger.Source.Range").split(",")}
+            if name.upper() in allowed:
+                return name
+        raise UnsupportedFeature(
+            f"this scope has no {source.value} trigger source "
+            f"(available: {self._get('Acquisition.Trigger.Source.Range')})"
+        )
+
     def configure_trigger(self, config: TriggerConfig) -> None:
         trg = "Acquisition.Trigger"
-        if config.source is not None:
-            self._check_channel(config.source)
+        new_src = self._trigger_source_value(config.source) if config.source is not None else None
         if config.coupling == TriggerCoupling.NOISE_REJECT:
             raise UnsupportedFeature(
                 "LeCroy MAUI has no noise-reject trigger coupling (use HFREJ/LFREJ or hysteresis)"
             )
-        if config.type is not None:
-            self._set(f"{trg}.Type", TRIGGER_TYPES[config.type])
-        if config.source is not None:
-            src = self._src(config.source)
-            self._set(f"{trg}.Source", src)
+        if new_src is not None:
+            src = new_src
         elif any(v is not None for v in (config.level, config.slope, config.coupling)):
             src = self._trigger_source_name()
         else:
             src = None
+        line = src is not None and src.upper() == "LINE"
+        if line:
+            if config.level is not None:
+                raise UnsupportedFeature("the line (mains) trigger has no level")
+            if config.coupling not in (None, TriggerCoupling.DC):
+                raise UnsupportedFeature("the line (mains) trigger coupling is fixed to DC")
+            if config.type not in (None, TriggerType.EDGE):
+                raise UnsupportedFeature("the line (mains) trigger is an edge trigger only")
+        if config.type is not None:
+            self._set(f"{trg}.Type", TRIGGER_TYPES[config.type])
+        elif line and new_src is not None:
+            self._set(f"{trg}.Type", TRIGGER_TYPES[TriggerType.EDGE])
+        if new_src is not None:
+            self._set(f"{trg}.Source", new_src)
         if config.level is not None:
             self._set(f"{trg}.{src}.Level", float(config.level))
         if config.slope is not None:
             self._set(f"{trg}.{src}.Slope", TRIGGER_SLOPES[config.slope])
-        if config.coupling is not None:
+        if config.coupling is not None and not line:
             self._set(f"{trg}.{src}.Coupling", TRIGGER_COUPLINGS[config.coupling])
         if config.holdoff is not None:
             if config.holdoff == 0:
@@ -693,9 +730,14 @@ class LeCroyScope(Scope):
         trg = "Acquisition.Trigger"
         ttype = TRIGGER_TYPES_REVERSE.get(self._get(f"{trg}.Type").upper())
         src_name = self._trigger_source_name()
-        # only analog channels and Ext have per-source Level/Slope/Coupling (not Line)
+        # analog channels and Ext have per-source Level/Slope/Coupling; Line only a Slope
+        line = src_name.upper() == "LINE"
         has_src_obj = _channel_from_source(src_name) is not None or src_name.upper().startswith("EXT")
         slope = coupling = level = None
+        if line:
+            slope = {v.upper(): k for k, v in TRIGGER_SLOPES.items()}.get(
+                self._get(f"{trg}.Line.Slope").upper()
+            )
         if has_src_obj:
             slope = {v.upper(): k for k, v in TRIGGER_SLOPES.items()}.get(
                 self._get(f"{trg}.{src_name}.Slope").upper()
@@ -724,7 +766,7 @@ class LeCroyScope(Scope):
                 width = self._get_float(f"{trg}.Width.{limit}")
         return TriggerConfig(
             type=ttype,
-            source=_channel_from_source(src_name),
+            source=_channel_from_source(src_name) or TRIGGER_SOURCES_REVERSE.get(src_name.upper()),
             level=level,
             slope=slope,
             coupling=coupling,
