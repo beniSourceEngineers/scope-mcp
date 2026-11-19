@@ -17,6 +17,7 @@ pyvisa-py = ["pyvisa-py", "psutil", "zeroconf"]
 usb = ["pyvisa-py", "pyusb", "libusb-package"]
 gui = [
     "dearpygui>=2.3.1",
+    "numpy>=2.2.6",
 ]
 
 [project.scripts]

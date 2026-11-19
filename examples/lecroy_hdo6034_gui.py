@@ -4,6 +4,7 @@ Tabs on the left:
     Channels   C1..C4: on/off, label, V/div, offset, coupling/termination, BW limit, probe, invert
     Trigger    type, source, level, slope, coupling, mode, holdoff, pulse width + timebase,
                Run / Stop / Single / Force
+    Harmonics  FFT of a channel: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
 Right side:  "Get image" pulls the current screen (JPG by default) and shows it right away.
              Optional auto-refresh and auto-save to ./out.
 
@@ -35,6 +36,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import dearpygui.dearpygui as dpg
+
+import harmonics_panel  # examples/harmonics_panel.py
 
 from scopemcp import connect
 from scopemcp.base import Scope
@@ -488,6 +491,8 @@ def build_gui() -> None:
                             build_channel(ch)
                     with dpg.tab(label="Trigger"):
                         build_trigger()
+                    with dpg.tab(label="Harmonics"):
+                        harmonics_panel.build(worker.submit, need_scope, set_status, CHANNELS, OUT)
 
             with dpg.child_window(height=-28, tag="img_panel"):
                 with dpg.group(horizontal=True):
