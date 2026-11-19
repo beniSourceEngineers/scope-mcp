@@ -4,7 +4,8 @@ Tabs on the left:
     Channels   C1..C4: on/off, label, V/div, offset, coupling/termination, BW limit, probe, invert
     Trigger    type, source, level, slope, coupling, mode, holdoff, pulse width + timebase,
                Run / Stop / Single / Force
-    Harmonics  FFT of a channel: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
+    Math       F1..F8: A+B, A-B, A*B, A/B, -A, |A|, integral, derivative, average, rescale, FFT ...
+    Harmonics  FFT of a channel or math trace: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
 Right side:  "Get image" pulls the current screen (JPG by default) and shows it right away.
              Optional auto-refresh and auto-save to ./out.
 
@@ -38,6 +39,7 @@ from typing import Callable, Optional
 import dearpygui.dearpygui as dpg
 
 import harmonics_panel  # examples/harmonics_panel.py
+import math_panel  # examples/math_panel.py
 
 from scopemcp import connect
 from scopemcp.base import Scope
@@ -57,6 +59,7 @@ from scopemcp.models import (
 
 DEFAULT_RESOURCE = sys.argv[1] if len(sys.argv) > 1 else "TCPIP0::192.168.1.60::inst0::INSTR"
 CHANNELS = 4
+MATH_SLOTS = 8  # F1..F8
 OUT = Path("out")
 
 # GUI labels -> API values -------------------------------------------------------------
@@ -211,6 +214,7 @@ def read_all() -> None:
     for ch in range(1, CHANNELS + 1):
         read_channel(ch)
     read_trigger()
+    read_math()
 
 
 # Channels -----------------------------------------------------------------------------
@@ -391,6 +395,10 @@ def build_trigger() -> None:
                            user_data=what)
 
 
+def read_math() -> None:
+    """Replaced by the Math tab's reader in build_gui()."""
+
+
 # Screen image -------------------------------------------------------------------------
 _texture: Optional[int] = None
 _image_size = (0, 0)
@@ -469,6 +477,7 @@ def auto_refresh_tick() -> None:
 
 # Layout -------------------------------------------------------------------------------
 def build_gui() -> None:
+    global read_math
     dpg.create_context()
     dpg.create_viewport(title="LeCroy HDO6034 - scopemcp", width=1500, height=900)
 
@@ -491,8 +500,12 @@ def build_gui() -> None:
                             build_channel(ch)
                     with dpg.tab(label="Trigger"):
                         build_trigger()
+                    with dpg.tab(label="Math"):
+                        read_math = math_panel.build(worker.submit, need_scope, set_status,
+                                                     CHANNELS, MATH_SLOTS, parse_si, fmt_si)
                     with dpg.tab(label="Harmonics"):
-                        harmonics_panel.build(worker.submit, need_scope, set_status, CHANNELS, OUT)
+                        harmonics_panel.build(worker.submit, need_scope, set_status, CHANNELS, OUT,
+                                              math_slots=MATH_SLOTS)
 
             with dpg.child_window(height=-28, tag="img_panel"):
                 with dpg.group(horizontal=True):

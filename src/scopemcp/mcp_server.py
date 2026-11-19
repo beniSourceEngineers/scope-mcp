@@ -30,11 +30,13 @@ from .models import (
     AcquisitionConfig,
     ChannelConfig,
     ImageFormat,
+    MathConfig,
     MeasurementResult,
     MeasurementType,
     ScopeInfo,
     TimebaseConfig,
     TriggerConfig,
+    Waveform,
 )
 
 mcp = _Server(
@@ -323,27 +325,70 @@ def get_waveform(
     file path to write the full record as CSV (time_s, volts) on this PC."""
     with _lock:
         wf = _get(name).get_waveform(channel)
+    return {"channel": channel, **_waveform_summary(wf, max_points, save_csv)}
+
+
+def _waveform_summary(wf: Waveform, max_points: int, save_csv: Optional[str]) -> dict:
     y = wf.y
     if save_csv:
         p = Path(save_csv).expanduser()
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["time_s", "volts"])
+            if wf.unit_x.upper() == "S" and wf.unit_y.upper() == "V":
+                w.writerow(["time_s", "volts"])
+            else:
+                w.writerow([f"x_{wf.unit_x}", f"y_{wf.unit_y}"])
             for i, v in enumerate(y):
                 w.writerow([wf.x0 + i * wf.dx, v])
     step = max(1, -(-len(y) // max_points)) if max_points > 0 else 1  # ceil: <= max_points
     return {
-        "channel": channel,
         "points_total": len(y),
         "x0": wf.x0,
         "dx": wf.dx * step,
+        "unit_x": wf.unit_x,
+        "unit_y": wf.unit_y,
         "y": y[::step],
         "min": min(y) if y else None,
         "max": max(y) if y else None,
         "mean": sum(y) / len(y) if y else None,
         "csv": save_csv,
     }
+
+
+# ------------------------------------------------------------------ math traces
+
+
+@_tool
+def configure_math(slot: int, config: MathConfig, name: str = "scope") -> MathConfig:
+    """Set up math trace F<slot> computed by the scope: operation (add, subtract, multiply,
+    divide on two sources; negate, abs, square, sqrt, integral, derivative, average,
+    reciprocal, rescale, fft on one), sources ('C1'.. channels, 'F1'.. other math traces),
+    on/off, label, vertical scale/offset, rescale gain/offset, averages.
+    Returns the math setup read back (with the scope's equation text)."""
+    with _lock:
+        s = _get(name)
+        s.configure_math(slot, config)
+        return s.get_math(slot)
+
+
+@_tool
+def get_math(slot: int, name: str = "scope") -> MathConfig:
+    """Read back the setup of math trace F<slot> (operation is null for setups the API
+    cannot describe, e.g. two cascaded operators; equation shows what the scope computes)."""
+    with _lock:
+        return _get(name).get_math(slot)
+
+
+@_tool
+def get_math_waveform(
+    slot: int, max_points: int = 1000, save_csv: Optional[str] = None, name: str = "scope"
+) -> dict:
+    """Read the samples of math trace F<slot> (it must be enabled). Same format as
+    get_waveform; unit_x / unit_y tell the units (e.g. Hz and dB for an FFT)."""
+    with _lock:
+        wf = _get(name).get_math_waveform(slot)
+    return {"slot": slot, "source": wf.source or f"F{slot}", **_waveform_summary(wf, max_points, save_csv)}
 
 
 # ------------------------------------------------------------------ setups

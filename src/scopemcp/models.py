@@ -91,6 +91,31 @@ class MeasurementType(str, Enum):
     PHASE = "phase"  # needs source2
 
 
+class MathOperation(str, Enum):
+    """Operation of a math trace (F1..Fn on LeCroy). Which ones exist depends on the driver."""
+
+    ADD = "add"  # source1 + source2
+    SUBTRACT = "subtract"  # source1 - source2
+    MULTIPLY = "multiply"  # source1 * source2
+    DIVIDE = "divide"  # source1 / source2
+    NEGATE = "negate"  # -source1
+    ABS = "abs"
+    SQUARE = "square"
+    SQRT = "sqrt"
+    INTEGRAL = "integral"
+    DERIVATIVE = "derivative"
+    AVERAGE = "average"  # over sweeps, see MathConfig.averages
+    RECIPROCAL = "reciprocal"  # 1 / source1
+    RESCALE = "rescale"  # rescale_gain * source1 + rescale_offset
+    FFT = "fft"
+
+
+#: Operations that take two sources.
+TWO_SOURCE_MATH = frozenset(
+    {MathOperation.ADD, MathOperation.SUBTRACT, MathOperation.MULTIPLY, MathOperation.DIVIDE}
+)
+
+
 class ImageFormat(str, Enum):
     PNG = "png"
     BMP = "bmp"
@@ -164,6 +189,32 @@ class AcquisitionConfig(BaseModel):
     sample_rate: Optional[float] = Field(None, gt=0, description="Samples per second")
 
 
+class MathConfig(BaseModel):
+    """A math trace computed by the scope from channels or other traces. ``None`` = unchanged.
+
+    Sources are trace names: "C1".."C4" (analog channels), "F1".. (other math traces),
+    "M1".. (memories), as the driver allows.
+    """
+
+    enabled: Optional[bool] = Field(None, description="Show (and compute) the trace")
+    operation: Optional[MathOperation] = None
+    source1: Optional[str] = Field(None, description="e.g. 'C1'")
+    source2: Optional[str] = Field(
+        None, description="Second source for add / subtract / multiply / divide, e.g. 'C2'"
+    )
+    label: Optional[str] = Field(None, description="Display name shown on screen")
+    scale: Optional[float] = Field(None, gt=0, description="Vertical scale in result units per division")
+    offset: Optional[float] = Field(
+        None, description="Value shown at the vertical centre of the screen (result units)"
+    )
+    rescale_gain: Optional[float] = Field(None, description="RESCALE: multiplier a in a*x + b")
+    rescale_offset: Optional[float] = Field(None, description="RESCALE: adder b in a*x + b")
+    averages: Optional[int] = Field(None, ge=1, description="AVERAGE: number of sweeps")
+    equation: Optional[str] = Field(
+        None, description="Read-only: the formula as the scope shows it (ignored when configuring)"
+    )
+
+
 # --------------------------------------------------------------------------- results
 
 
@@ -182,12 +233,13 @@ class MeasurementResult(BaseModel):
 
 
 class Waveform(BaseModel):
-    channel: int
+    channel: int = Field(description="Channel number (for a math trace: its slot number)")
     x0: float = Field(description="Time of first sample relative to trigger, s")
     dx: float = Field(description="Sample interval, s")
     y: list[float] = Field(description="Samples in V")
     unit_x: str = "s"
     unit_y: str = "V"
+    source: Optional[str] = Field(None, description="Trace name, e.g. 'C1' or 'F2' for math")
 
 
 MEASUREMENT_UNITS: dict[MeasurementType, str] = {

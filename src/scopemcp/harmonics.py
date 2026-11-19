@@ -37,6 +37,7 @@ class Harmonic(BaseModel):
 
 class HarmonicsResult(BaseModel):
     channel: int
+    source: Optional[str] = Field(None, description="Trace name, e.g. 'C1' or 'F2'")
     fundamental_hz: float
     dc: float = Field(description="Mean value of the record")
     total_rms: float = Field(description="True RMS of the record incl. DC")
@@ -153,7 +154,7 @@ def analyze_harmonics(
     s = spec[: (m // step) * step].reshape(-1, step)
     idx = s.argmax(axis=1) + np.arange(s.shape[0]) * step
     return HarmonicsResult(
-        channel=wf.channel, fundamental_hz=f1, dc=dc, total_rms=total_rms, thd_percent=thd,
+        channel=wf.channel, source=wf.source, fundamental_hz=f1, dc=dc, total_rms=total_rms, thd_percent=thd,
         harmonics=harmonics, sample_rate_hz=fs, record_length=n, resolution_hz=df,
         periods_in_record=f1 * n / fs,
         spectrum_freq_hz=(idx * df).tolist(), spectrum_amplitude=s.max(axis=1).tolist(),

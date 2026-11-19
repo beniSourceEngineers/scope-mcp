@@ -57,3 +57,19 @@ def test_get_waveform_never_returns_more_than_max_points():
     data = json.loads(text(out))
     assert data["points_total"] == 1999
     assert len(data["y"]) <= 1000
+
+
+def test_math_tools_on_simulator(tmp_path):
+    import json
+
+    call("connect_scope", resource="sim://")
+    out = json.loads(text(call("configure_math", slot=1, config={
+        "enabled": True, "operation": "subtract", "source1": "C2", "source2": "C1"})))
+    assert out["operation"] == "subtract" and out["equation"] == "(C2-C1)"
+    assert json.loads(text(call("get_math", slot=1)))["source2"] == "C1"
+    data = json.loads(text(call("get_math_waveform", slot=1, max_points=100,
+                                save_csv=str(tmp_path / "f1.csv"))))
+    assert data["source"] == "F1" and len(data["y"]) <= 100 and data["points_total"] == 10000
+    assert (tmp_path / "f1.csv").read_text().startswith("time_s,volts")
+    with pytest.raises(Exception, match="needs|fft|FFT"):
+        call("configure_math", slot=2, config={"operation": "fft"})

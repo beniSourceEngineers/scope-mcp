@@ -1,6 +1,6 @@
 """Harmonics tab for the DearPyGui scope examples (used by lecroy_hdo6034_gui.py).
 
-Fetches a channel's waveform, runs scopemcp.harmonics.analyze_harmonics on the PC and
+Fetches a channel's (or math trace's) waveform, runs scopemcp.harmonics.analyze_harmonics on the PC and
 shows THD, a bar chart of H2..Hn in % of the fundamental, a table and the spectrum.
 """
 
@@ -29,6 +29,10 @@ def _num(text: str) -> Optional[float]:
     return float(text)
 
 
+def _name(r: HarmonicsResult) -> str:
+    return r.source or f"C{r.channel}"
+
+
 def _fmt(v: float, unit: str = "") -> str:
     if v == 0:
         return f"0 {unit}".strip()
@@ -39,11 +43,11 @@ def _fmt(v: float, unit: str = "") -> str:
 
 
 def build(submit: Callable, need_scope: Callable, set_status: Callable, channels: int,
-          out_dir: Path) -> None:
+          out_dir: Path, math_slots: int = 0) -> None:
     """Create the tab contents. ``submit(what, job(scope), done(result))`` runs on the worker."""
 
     def analyze() -> None:
-        ch = int(dpg.get_value("hm_ch")[1:])
+        trace = dpg.get_value("hm_ch")
         n = int(dpg.get_value("hm_n"))
         try:
             f1 = _num(dpg.get_value("hm_f1"))
@@ -53,10 +57,10 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
             return
 
         def job(scope):
-            wf = need_scope(scope).get_waveform(ch, max_points=int(maxp) if maxp else None)
+            wf = need_scope(scope).get_trace_waveform(trace, max_points=int(maxp) if maxp else None)
             return analyze_harmonics(wf, n_harmonics=n, fundamental_hz=f1)
 
-        submit(f"Harmonics C{ch}", job, show)
+        submit(f"Harmonics {trace}", job, show)
 
     def show(r: HarmonicsResult) -> None:
         global _last
@@ -66,7 +70,7 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
         if r.periods_in_record < 10:
             warn = f"   ! only {r.periods_in_record:.1f} periods in the record: use a slower time/div"
         dpg.set_value("hm_summary",
-                      f"C{r.channel}  f1 = {_fmt(r.fundamental_hz, 'Hz')}   "
+                      f"{_name(r)}  f1 = {_fmt(r.fundamental_hz, 'Hz')}   "
                       f"H1 = {_fmt(h1.rms, 'V')} rms ({_fmt(h1.amplitude, 'V')} pk)   "
                       f"THD = {r.thd_percent:.3g} %   DC = {_fmt(r.dc, 'V')}   "
                       f"True RMS = {_fmt(r.total_rms, 'V')}\n"
@@ -104,7 +108,7 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
             set_status("no harmonics result yet", error=True)
             return
         out_dir.mkdir(exist_ok=True)
-        p = out_dir / f"harmonics_C{_last.channel}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+        p = out_dir / f"harmonics_{_name(_last)}_{datetime.now():%Y%m%d_%H%M%S}.csv"
         with p.open("w") as f:
             f.write(f"# f1_hz={_last.fundamental_hz:.9g} thd_percent={_last.thd_percent:.6g} "
                     f"dc_v={_last.dc:.6g} true_rms_v={_last.total_rms:.6g}\n")
@@ -114,7 +118,8 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
                         f"{h.percent_of_fundamental:.6g},{'' if h.dbc is None else f'{h.dbc:.3f}'}\n")
         set_status(f"saved {p.resolve()}")
 
-    dpg.add_combo([f"C{c}" for c in range(1, channels + 1)], label="Channel", tag="hm_ch",
+    traces = [f"C{c}" for c in range(1, channels + 1)] + [f"F{f}" for f in range(1, math_slots + 1)]
+    dpg.add_combo(traces, label="Trace", tag="hm_ch",
                   default_value="C1", width=140)
     dpg.add_input_int(label="Harmonics", tag="hm_n", default_value=20, min_value=2,
                       max_value=200, min_clamped=True, max_clamped=True, width=140)
