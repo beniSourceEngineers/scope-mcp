@@ -1,14 +1,16 @@
 # scopemcp
 
 One Python API, and one MCP server, for oscilloscopes from different vendors.
-Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000; DPO/MSO5000 and DPO7000 are not supported yet) and
+Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000, TDS3000/B/C e.g. TDS3044B; DPO/MSO5000 and DPO7000 are not supported yet) and
 **Teledyne LeCroy** (MAUI scopes: WaveSurfer, HDO, WaveRunner, WavePro),
 **Rigol** (DS2000/DS2000A e.g. DS2072A, DS1000Z/MSO1000Z e.g. DS1054Z, MSO5000/DS7000/MSO8000), plus a
 **simulator** for trying things without hardware.
 
 Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over LAN: set the scope to
 "LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet. Rigol over LAN:
-`TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`.
+`TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`. Tektronix TDS3000 over LAN:
+`http://<ip>` (the scope's e*Scope web interface; works when the firmware has no VXI-11 server)
+or `TCPIP0::<ip>::inst0::INSTR` where VXI-11 exists.
 
 ## Setup (uv)
 
@@ -141,7 +143,7 @@ src/scopemcp/
   base.py          the API (abstract Scope class)
   transport.py     VISA + raw socket
   factory.py       connect() + *IDN? auto-detect
-  drivers/         tektronix.py, lecroy.py, rigol.py, simulated.py
+  drivers/         tektronix.py, tektronix_tds3000.py, lecroy.py, rigol.py, simulated.py
   mcp_server.py    MCP tools
 tests/             driver tests with a scripted fake transport, MCP tests on the simulator
 ```
@@ -150,7 +152,7 @@ tests/             driver tests with a scripted fake transport, MCP tests on the
 
 The drivers are unit-tested against scripted replies (157 tests), **not yet against real
 instruments**. Tektronix command names were cross-checked against Tektronix's `tm_devices`
-command tables. LeCroy command names come partly from the MAUI automation manual and partly
+command tables; the TDS3000 commands come from its programmer manual (071-0381-03). LeCroy command names come partly from the MAUI automation manual and partly
 from memory; check these first on a real scope (use the XStream Browser on the scope):
 
 - `app.Measure.Px.ParamEngine` names (`Freq` vs `Frequency`, `PkPk`, `Duty`, `DeltaTimeAtLevel`, ...)

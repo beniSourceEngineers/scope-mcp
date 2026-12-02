@@ -54,8 +54,8 @@ from ..models import (
 NEW = "new"
 LEGACY = "legacy"
 
-#: Tek returns this for "no valid measurement value"
-TEK_NO_VALUE = 9.91e37
+#: Tek returns this for "no valid measurement value" (the TDS3000 sends 9.9E37)
+TEK_NO_VALUE = 9.9e37
 
 # --------------------------------------------------------------------------- mappings
 

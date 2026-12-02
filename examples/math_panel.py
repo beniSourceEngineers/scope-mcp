@@ -41,9 +41,19 @@ def _label_for(op: Optional[MathOperation]) -> str:
 
 
 def build(submit: Callable, need_scope: Callable, set_status: Callable, channels: int,
-          math_slots: int, parse_si: Callable, fmt_si: Callable) -> Callable[[], None]:
-    """Create the tab contents; returns ``read()`` (reads the selected slot)."""
-    sources = [f"C{c}" for c in range(1, channels + 1)] + [f"F{f}" for f in range(1, math_slots + 1)]
+          math_slots: int, parse_si: Callable, fmt_si: Callable,
+          operations: Optional[list[MathOperation]] = None,
+          note: Optional[str] = None) -> Callable[[], None]:
+    """Create the tab contents; returns ``read()`` (reads the selected slot).
+
+    ``operations`` limits the operation list to what the scope offers; ``note`` replaces
+    the help text under the controls.
+    """
+    # with a single math trace it cannot be its own source
+    sources = [f"C{c}" for c in range(1, channels + 1)]
+    if math_slots > 1:
+        sources += [f"F{f}" for f in range(1, math_slots + 1)]
+    ops = [k for k, v in OPERATIONS.items() if operations is None or v in operations]
 
     def slot() -> int:
         return int(dpg.get_value("m_slot")[1:])
@@ -109,7 +119,7 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
     dpg.add_combo([f"F{f}" for f in range(1, math_slots + 1)], label="Trace", tag="m_slot",
                   default_value="F1", width=140, callback=read)
     dpg.add_checkbox(label="On", tag="m_on")
-    dpg.add_combo(list(OPERATIONS) + [OTHER], label="Operation", tag="m_op",
+    dpg.add_combo(ops + [OTHER], label="Operation", tag="m_op",
                   default_value="A - B", width=180, callback=show_fields)
     dpg.add_combo(sources, label="Source A", tag="m_src1", default_value="C1", width=140)
     dpg.add_combo(sources, label="Source B", tag="m_src2", default_value="C2", width=140)
@@ -126,6 +136,9 @@ def build(submit: Callable, need_scope: Callable, set_status: Callable, channels
         dpg.add_button(label="Read", callback=read, width=90)
         dpg.add_button(label="Off", callback=turn_off, width=60)
     dpg.add_text("", tag="m_eq", color=(150, 200, 255), wrap=380)
-    dpg.add_text("Sources: C1..C4 channels, F1..F8 other math traces.\nThe Harmonics tab can "
-                 "analyze F traces too.", color=(150, 150, 150))
+    if note is None:
+        note = (f"Sources: C1..C{channels} channels"
+                + (f", F1..F{math_slots} other math traces" if math_slots > 1 else "")
+                + ".\nThe Harmonics tab can analyze F traces too.")
+    dpg.add_text(note, color=(150, 150, 150), wrap=380)
     return read

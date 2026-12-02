@@ -1,11 +1,12 @@
 """Byte-level connections to an instrument.
 
-Two implementations:
+Three implementations:
 
 * :class:`VisaTransport` - anything PyVISA can open: USB-TMC (``USB0::...::INSTR``),
   VXI-11 (``TCPIP0::1.2.3.4::inst0::INSTR``), HiSLIP (``TCPIP0::1.2.3.4::hislip0::INSTR``),
   raw sockets (``TCPIP0::1.2.3.4::5025::SOCKET``). Needs ``pyvisa`` (+ ``pyvisa-py``
   if no NI/Keysight/Tek VISA is installed).
+* :class:`EScopeTransport` - Tektronix TDS3000 e*Scope web interface (``http://<ip>``).
 * :class:`SocketTransport` - plain TCP SCPI socket, no dependencies. Useful for
   Tektronix (port 4000) and LeCroy MAUI scopes in "TCPIP (VXI-11)"/LXI or socket mode.
 
@@ -228,6 +229,90 @@ class SocketTransport:
         self._sock.close()
 
 
+def _http_read(req, timeout: float, what: str) -> bytes:
+    """GET/POST and return the body. The TDS3000 web server announces a Content-Length
+    larger than the page it sends, so a short read is the normal end of the reply."""
+    import http.client
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                return resp.read()
+            except http.client.IncompleteRead as exc:
+                return exc.partial
+    except (OSError, http.client.HTTPException) as exc:
+        raise TransportError(f"{what} failed: {exc}") from exc
+
+
+class EScopeTransport:
+    """Tektronix e*Scope web interface (TDS3000/B/C): ``http://<ip>[:port]``.
+
+    Some TDS3000 firmware (e.g. TDS3044B v3.36) has an Ethernet port but no VXI-11
+    server. Its web server still has a Talk/Listen page (``Comm.html``) that sends one
+    command per HTTP POST and returns the reply inside a ``<TEXTAREA>``, and serves the
+    live screen as ``Image.png``. Limits of this path:
+
+    * text only: binary blocks (``CURVe?`` in RIBinary) do not survive the HTML page, so
+      :meth:`query_binary` is not available (``supports_binary`` is False; drivers fall
+      back to ASCII);
+    * commands are limited to :data:`MAX_COMMAND` characters. Longer ones crash the
+      scope's network stack (seen on a TDS3044B v3.36 at 166 characters), so they are
+      refused here.
+    """
+
+    MAX_COMMAND = 120
+    supports_binary = False
+
+    def __init__(self, url: str, timeout: float = 10.0):
+        u = url.strip().rstrip("/")
+        if "://" not in u:
+            u = "http://" + u
+        self.resource = u
+        self.timeout = timeout
+        # connection check: a scope answers its own *IDN? via the Talk/Listen page
+        self._post_command("*IDN?")
+
+    def _post_command(self, cmd: str) -> str:
+        import html
+        import urllib.request
+
+        if len(cmd) > self.MAX_COMMAND:
+            raise TransportError(
+                f"command too long for the e*Scope interface ({len(cmd)} > {self.MAX_COMMAND} chars)"
+            )
+        if "\r" in cmd or "\n" in cmd:
+            raise TransportError("e*Scope commands must be a single line")
+        body = f"COMMAND={cmd}\r\ngpibsend=Send\r\n".encode("ascii")
+        req = urllib.request.Request(
+            f"{self.resource}/Comm.html", data=body, headers={"Content-Type": "text/plain"}
+        )
+        page = _http_read(req, self.timeout, f"e*Scope request to {self.resource}").decode("latin-1")
+        m = re.search(r"<TEXTAREA[^>]*>(.*?)</TEXTAREA>", page, re.IGNORECASE | re.DOTALL)
+        if m is None:
+            raise TransportError("e*Scope: unexpected reply (no Talk/Listen response field)")
+        return html.unescape(m.group(1))
+
+    def write(self, cmd: str) -> None:
+        self._post_command(cmd)
+
+    def query(self, cmd: str) -> str:
+        return self._post_command(cmd).strip()
+
+    def query_binary(self, cmd: str) -> bytes:
+        raise TransportError("the e*Scope interface cannot transfer binary blocks; use ASCII")
+
+    def get_screen_png(self) -> bytes:
+        """The live screen as PNG (``Image.png``, 640 x 480)."""
+        return _http_read(f"{self.resource}/Image.png", max(self.timeout, 30), "e*Scope screen image")
+
+    def set_timeout(self, seconds: float) -> None:
+        self.timeout = seconds
+
+    def close(self) -> None:
+        pass  # stateless: one HTTP request per command
+
+
 def open_transport(resource: str, timeout: float = 10.0) -> Transport:
     """Open a transport from a resource string.
 
@@ -235,9 +320,12 @@ def open_transport(resource: str, timeout: float = 10.0) -> Transport:
     * ``"TCPIP0::192.168.1.20::4000::SOCKET"`` -> :class:`SocketTransport` as well: a VISA
       SOCKET session has no END indicator, so raw (termination-less) reads of binary
       data through VISA only stop at the timeout and fail
+    * ``"http://192.168.1.20"`` -> :class:`EScopeTransport` (Tektronix TDS3000 web interface)
     * anything else (``USB0::...``, ``TCPIP0::...``) -> :class:`VisaTransport`
     """
     r = resource.strip()
+    if r.lower().startswith("http://"):
+        return EScopeTransport(r, timeout)
     if r.lower().startswith("socket://"):
         r = r[len("socket://") :]
         host, _, port = r.rpartition(":")
