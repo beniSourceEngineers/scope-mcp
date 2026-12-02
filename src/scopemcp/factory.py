@@ -22,6 +22,19 @@ def _tek():
     return TektronixScope
 
 
+def _tds3000():
+    from .drivers.tektronix_tds3000 import TDS3000Scope
+
+    return TDS3000Scope
+
+
+def _is_tds3000(idn: str) -> bool:
+    from .drivers.tektronix_tds3000 import is_tds3000
+
+    parts = idn.split(",")
+    return parts[0].strip().startswith("TEKTRONIX") and len(parts) > 1 and is_tds3000(parts[1])
+
+
 def _lecroy():
     from .drivers.lecroy import LeCroyScope
 
@@ -34,6 +47,7 @@ def _rigol():
     return RigolScope
 
 
+register_driver(_is_tds3000, _tds3000)  # before the generic Tektronix entry
 register_driver(lambda idn: idn.startswith("TEKTRONIX"), _tek)
 register_driver(lambda idn: "LECROY" in idn.split(",")[0], _lecroy)
 register_driver(lambda idn: idn.split(",")[0].strip().startswith("RIGOL"), _rigol)
@@ -62,6 +76,7 @@ def connect(
         "TCPIP0::192.168.1.50::inst0::INSTR"       VXI-11 / LXI
         "TCPIP0::192.168.1.50::hislip0::INSTR"     HiSLIP (Tek 4/5/6 series)
         "192.168.1.50:4000"                        Tektronix raw socket
+        "http://192.168.1.55"                      Tektronix TDS3000 e*Scope web interface
         "TCPIP0::192.168.1.60::inst0::INSTR"       LeCroy MAUI (VXI-11/LXI mode)
         "192.168.1.70:5555"                        Rigol raw socket
 
@@ -77,7 +92,11 @@ def connect(
     try:
         idn = t.query("*IDN?")
         if driver:
-            cls = {"tektronix": _tek, "lecroy": _lecroy, "rigol": _rigol}[driver.lower()]()
+            name = driver.lower()
+            if name == "tektronix" and _is_tds3000(idn.upper()):
+                cls = _tds3000()  # same vendor driver name, TDS3000 command dialect
+            else:
+                cls = {"tektronix": _tek, "lecroy": _lecroy, "rigol": _rigol}[name]()
         else:
             cls = driver_for_idn(idn)
         return cls(t, idn=idn)

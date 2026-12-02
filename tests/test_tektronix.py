@@ -544,3 +544,28 @@ def test_trim_png_ignores_iend_inside_idat():
 
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\0" * 13) + chunk(b"IDAT", b"xxIENDyy") + chunk(b"IEND", b"")
     assert _trim_image(b"junk" + png + b"\n", ImageFormat.PNG) == png
+
+
+
+def test_trigger_line_and_aux_sources():
+    from scopemcp.models import TriggerSource
+
+    t, s = make(IDN_NEW, **{"TRIGger:A:TYPe?": "EDGE"})
+    t.log.clear()
+    s.configure_trigger(TriggerConfig(source=TriggerSource.LINE, slope=TriggerSlope.FALLING))
+    assert t.writes() == ["TRIGger:A:EDGE:SOUrce LINE", "TRIGger:A:EDGE:SLOpe FALL"]
+    t.state.update({"TRIGGER:A:EDGE:SOURCE": "LINE", "TRIGGER:A:EDGE:SLOPE": "FALL",
+                    "TRIGGER:A:EDGE:COUPLING": "DC", "TRIGGER:A:MODE": "AUTO",
+                    "ACQUIRE:STOPAFTER": "RUNSTOP", "TRIGGER:A:HOLDOFF:TIME": "0"})
+    tr = s.get_trigger()
+    assert tr.source == TriggerSource.LINE and tr.level is None
+    s.configure_trigger(TriggerConfig(source="ext"))
+    assert t.writes()[-1] == "TRIGger:A:EDGE:SOUrce AUXiliary"
+    t.state["TRIGGER:A:EDGE:SOURCE"] = "AUX"
+    assert s.get_trigger().source == TriggerSource.EXT
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(source="line", level=1.0))
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(source="ext10"))
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(TriggerConfig(source="line", type=TriggerType.PULSE_WIDTH))

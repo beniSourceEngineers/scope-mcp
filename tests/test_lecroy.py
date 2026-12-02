@@ -716,3 +716,191 @@ def test_wait_complete_restores_transport_timeout():
     s = LeCroyScope(t, idn=IDN)
     s.wait_complete(10)
     assert t.timeouts == [12.0, 42.0]
+
+
+# ----------------------------------------------------------------- math traces
+
+
+from scopemcp.models import MathConfig, MathOperation  # noqa: E402
+
+
+def _math_state(slot=3, **over):
+    f = f"Math.F{slot}"
+    st = {
+        f"{f}.View": "0", f"{f}.MathMode": "OneOperator", f"{f}.Operator1": "Track",
+        f"{f}.Source1": "C4", f"{f}.Source2": "None", f"{f}.LabelsText": "",
+        f"{f}.Zoom.VerScale": "1", f"{f}.Zoom.VerCenter": "0", f"{f}.Equation": "track(C4)",
+    }
+    st.update({f"{f}.{k}": v for k, v in over.items()})
+    return st
+
+
+def test_configure_math_two_sources():
+    s, t = make(state=_math_state())
+    s.configure_math(3, MathConfig(enabled=True, operation=MathOperation.SUBTRACT,
+                                   source1="c1", source2="C2", label="diff"))
+    assert t.vbs_writes() == [
+        "VBS 'app.Math.F3.MathMode = \"OneOperator\"'",
+        "VBS 'app.Math.F3.Source1 = \"C1\"'",
+        "VBS 'app.Math.F3.Source2 = \"C2\"'",
+        "VBS 'app.Math.F3.Operator1 = \"Difference\"'",
+        "VBS 'app.Math.F3.LabelsText = \"diff\"'",
+        "VBS 'app.Math.F3.ViewLabels = True'",
+        "VBS 'app.Math.F3.View = True'",  # last
+    ]
+
+
+@pytest.mark.parametrize("op,name", [
+    (MathOperation.ADD, "Sum"), (MathOperation.MULTIPLY, "Product"),
+    (MathOperation.DIVIDE, "Ratio"), (MathOperation.NEGATE, "Invert"),
+    (MathOperation.ABS, "Absolute"), (MathOperation.SQRT, "Square root"),
+    (MathOperation.INTEGRAL, "Integral"), (MathOperation.FFT, "FFT"),
+])
+def test_math_operator_mapping(op, name):
+    s, t = make(state=_math_state(Source2="C1"))
+    s.configure_math(3, MathConfig(operation=op))
+    assert t.state["Math.F3.Operator1"] == name
+
+
+@pytest.mark.parametrize("readback,op", [
+    ("AbsoluteValue", MathOperation.ABS), ("SquareRoot", MathOperation.SQRT),
+    ("Sum", MathOperation.ADD), ("Invert", MathOperation.NEGATE), ("Track", None),
+])
+def test_get_math_readback_names(readback, op):
+    s, _ = make(state=_math_state(Operator1=readback, Source2="C2"))
+    assert s.get_math(3).operation == op
+
+
+def test_get_math_full():
+    s, _ = make(state=_math_state(View="-1", Operator1="Sum", Source1="C1", Source2="C2",
+                                  LabelsText="sum", **{"Zoom.VerScale": "0.5",
+                                                       "Zoom.VerCenter": "0.1",
+                                                       "Equation": "(C1+C2)"}))
+    assert s.get_math(3) == MathConfig(
+        enabled=True, operation=MathOperation.ADD, source1="C1", source2="C2", label="sum",
+        scale=0.5, offset=0.1, equation="(C1+C2)",
+    )
+
+
+def test_get_math_dual_operator_mode_has_no_operation():
+    s, _ = make(state=_math_state(MathMode="TwoOperators", Operator1="Sum"))
+    assert s.get_math(3).operation is None
+
+
+def test_math_two_source_needs_source2():
+    s, t = make(state=_math_state(Source2="None"))
+    with pytest.raises(ScopeError, match="needs source2"):
+        s.configure_math(3, MathConfig(operation=MathOperation.ADD, source1="C1"))
+    assert t.vbs_writes() == []
+    # an existing valid Source2 is fine
+    s, t = make(state=_math_state(Source2="C2"))
+    s.configure_math(3, MathConfig(operation=MathOperation.ADD, source1="C1"))
+    assert t.state["Math.F3.Operator1"] == "Sum"
+
+
+@pytest.mark.parametrize("src", ["C5", "F3", "F9", "X1", "C"])
+def test_math_bad_sources(src):
+    s, _ = make(state=_math_state())
+    with pytest.raises(ScopeError):
+        s.configure_math(3, MathConfig(source1=src))
+
+
+def test_math_slot_range():
+    s, _ = make()
+    with pytest.raises(ScopeError, match="out of range"):
+        s.get_math(9)
+
+
+def test_math_rescale_average_and_scale():
+    s, t = make(state=_math_state())
+    s.configure_math(3, MathConfig(operation=MathOperation.RESCALE, rescale_gain=2.0,
+                                   rescale_offset=-0.5, scale=0.2, offset=1.0))
+    assert t.state["Math.F3.Operator1Setup.Multiplier"] == "2"
+    assert t.state["Math.F3.Operator1Setup.Adder"] == "-0.5"
+    assert t.state["Math.F3.Zoom.VariableVerZoom"] == "-1"
+    assert (t.state["Math.F3.Zoom.VerScale"], t.state["Math.F3.Zoom.VerCenter"]) == ("0.2", "1")
+    t.state["Math.F3.Operator1"] = "Rescale"
+    assert s.get_math(3).rescale_gain == 2.0
+    with pytest.raises(ScopeError, match="averages only"):
+        s.configure_math(3, MathConfig(averages=8))  # current operation is rescale
+    s.configure_math(3, MathConfig(operation=MathOperation.AVERAGE, averages=8))
+    assert t.state["Math.F3.Operator1Setup.Sweeps"] == "8"
+    assert s.get_math(3).averages == 8
+    with pytest.raises(ScopeError, match="rescale"):
+        s.configure_math(3, MathConfig(rescale_gain=3.0))
+
+
+def test_get_math_waveform_uses_f_trace():
+    blob = build_wavedesc([10, 20], gain=0.1, voff=0.0, dx=1e-9, x0=0.0)
+    s, t = make(answers={"F2:WAVEFORM? ALL": blob})
+    w = s.get_math_waveform(2)
+    assert "F2:WAVEFORM? ALL" in t.log
+    assert w.y == pytest.approx([1.0, 2.0])
+    assert (w.channel, w.source) == (2, "F2")
+    assert s.get_trace_waveform("f2").source == "F2"
+
+
+def test_get_math_waveform_empty_names_trace():
+    blob = build_wavedesc([], gain=1.0, voff=0.0, dx=1e-9, x0=0.0)
+    s, _ = make(answers={"F1:WAVEFORM? ALL": blob})
+    with pytest.raises(ScopeError, match="F1 has no waveform"):
+        s.get_math_waveform(1)
+
+
+def test_channel_waveform_has_source():
+    blob = build_wavedesc([1], gain=1.0, voff=0.0, dx=1e-9, x0=0.0)
+    s, _ = make(answers={"C3:WAVEFORM? ALL": blob})
+    assert s.get_waveform(3).source == "C3"
+
+
+# ----------------------------------------------------------------- trigger sources line / ext
+
+
+from scopemcp.models import TriggerSource  # noqa: E402
+
+_SRC_RANGE = {"Acquisition.Trigger.Source.Range": "C1,C2,C3,C4,Ext,Line"}
+
+
+def test_trigger_line_source():
+    s, t = make(state={**_SRC_RANGE, "Acquisition.Trigger.Source": "C1"})
+    s.configure_trigger(TriggerConfig(source=TriggerSource.LINE, slope=TriggerSlope.FALLING))
+    assert t.vbs_writes() == [
+        "VBS 'app.Acquisition.Trigger.Type = \"Edge\"'",
+        "VBS 'app.Acquisition.Trigger.Source = \"Line\"'",
+        "VBS 'app.Acquisition.Trigger.Line.Slope = \"Negative\"'",
+    ]
+    t.state.update({"Acquisition.Trigger.Type": "Edge", "Acquisition.TriggerMode": "Auto",
+                    "Acquisition.Trigger.HoldoffType": "Off"})
+    tr = s.get_trigger()
+    assert tr.source == TriggerSource.LINE and tr.slope == TriggerSlope.FALLING
+    assert tr.level is None and tr.coupling is None
+    s.configure_trigger(tr)  # a read-back config can be applied again
+
+
+@pytest.mark.parametrize("cfg", [
+    TriggerConfig(source="line", level=0.5),
+    TriggerConfig(source="line", coupling=TriggerCoupling.AC),
+    TriggerConfig(source="line", type=TriggerType.PULSE_WIDTH),
+])
+def test_trigger_line_rejects_level_coupling_width(cfg):
+    s, t = make(state=_SRC_RANGE)
+    with pytest.raises(UnsupportedFeature):
+        s.configure_trigger(cfg)
+    assert t.vbs_writes() == []
+
+
+def test_trigger_level_on_current_line_source_rejected():
+    s, _ = make(state={"Acquisition.Trigger.Source": "Line"})
+    with pytest.raises(UnsupportedFeature, match="no level"):
+        s.configure_trigger(TriggerConfig(level=1.0))
+
+
+def test_trigger_ext_source_and_unavailable_ext10():
+    s, t = make(state=_SRC_RANGE)
+    s.configure_trigger(TriggerConfig(source=TriggerSource.EXT, level=0.4,
+                                      coupling=TriggerCoupling.AC))
+    assert t.state["Acquisition.Trigger.Source"] == "Ext"
+    assert t.state["Acquisition.Trigger.Ext.Level"] == "0.4"
+    assert t.state["Acquisition.Trigger.Ext.Coupling"] == "AC"
+    with pytest.raises(UnsupportedFeature, match="ext10"):
+        s.configure_trigger(TriggerConfig(source=TriggerSource.EXT10))

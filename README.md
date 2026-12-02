@@ -1,14 +1,16 @@
 # scopemcp
 
 One Python API, and one MCP server, for oscilloscopes from different vendors.
-Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000; DPO/MSO5000 and DPO7000 are not supported yet) and
+Today: **Tektronix** (4/5/6 Series MSO, 2 Series MSO, MSO/DPO 2000/3000/4000, MDO3000/4000, TDS3000/B/C e.g. TDS3044B; DPO/MSO5000 and DPO7000 are not supported yet) and
 **Teledyne LeCroy** (MAUI scopes: WaveSurfer, HDO, WaveRunner, WavePro),
 **Rigol** (DS2000/DS2000A e.g. DS2072A, DS1000Z/MSO1000Z e.g. DS1054Z, MSO5000/DS7000/MSO8000), plus a
 **simulator** for trying things without hardware.
 
 Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over LAN: set the scope to
 "LXI (VXI-11)" in Utilities > Remote; VICP (port 1861) is not supported yet. Rigol over LAN:
-`TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`.
+`TCPIP0::<ip>::inst0::INSTR` or the raw socket `<ip>:5555`. Tektronix TDS3000 over LAN:
+`http://<ip>` (the scope's e*Scope web interface; works when the firmware has no VXI-11 server)
+or `TCPIP0::<ip>::inst0::INSTR` where VXI-11 exists.
 
 ## Setup (uv)
 
@@ -35,8 +37,9 @@ A complete Rigol example (setup, trigger, single shot, measurements, screenshot,
 
 GUI example for a LeCroy HDO6034 (DearPyGui): channel and trigger settings, run/stop/single,
 "Get image" which pulls the screen as JPG (or PNG/BMP) and shows it in the window, with
-optional auto-refresh and auto-save to `./out`, and a Harmonics tab (FFT on the PC: THD, H1..Hn,
-spectrum, CSV).
+optional auto-refresh and auto-save to `./out`, a Math tab (F1..F8: add / subtract / multiply /
+divide channels, negate, abs, integral, derivative, average, rescale, FFT, ...) and a Harmonics
+tab (FFT on the PC: THD, H1..Hn, spectrum, CSV; works on channels and math traces).
 Run it with:
 `uv run --extra gui python examples/lecroy_hdo6034_gui.py "TCPIP0::<ip>::inst0::INSTR"` (or `sim://`).
 
@@ -55,6 +58,8 @@ with connect("TCPIP0::192.168.1.50::inst0::INSTR") as scope:   # or "USB0::...::
     scope.configure_acquisition(AcquisitionConfig(mode=AcquisitionMode.AVERAGE, averages=16))
     scope.configure_trigger(TriggerConfig(type=TriggerType.EDGE, source=1, level=2.5,
                                           slope=TriggerSlope.RISING, mode=TriggerMode.NORMAL))
+    # or on the mains: TriggerConfig(source=TriggerSource.LINE, slope=TriggerSlope.RISING)
+    # (source also takes "ext"; Rigol DS2000 "ext5"; whatever the scope offers)
 
     if scope.single_and_wait(timeout=5):
         print(scope.measure(MeasurementType.RISE_TIME, 1))
@@ -65,6 +70,21 @@ with connect("TCPIP0::192.168.1.50::inst0::INSTR") as scope:   # or "USB0::...::
     scope.load_setup_file("setups/vbus.set")      # restore it later (same scope model)
     scope.save_setup_slot(1); scope.recall_setup_slot(1)   # scope-internal memory
 ```
+
+Math traces computed by the scope (LeCroy F1..F8, simulator F1..F4; other drivers raise
+`UnsupportedFeature`):
+
+```python
+scope.configure_math(1, MathConfig(enabled=True, operation=MathOperation.SUBTRACT,
+                                   source1="C1", source2="C2", label="C1-C2"))
+print(scope.get_math(1).equation)            # e.g. "(C1-C2)"
+wf = scope.get_math_waveform(1)              # or scope.get_trace_waveform("F1")
+```
+
+Operations: `add`, `subtract`, `multiply`, `divide` (two sources); `negate`, `abs`, `square`,
+`sqrt`, `integral`, `derivative`, `average` (`averages=`), `reciprocal`, `rescale`
+(`rescale_gain * x + rescale_offset`), `fft` (one source). Sources are trace names: `"C1"`..,
+`"F1"`.. (other math traces), on LeCroy also `"M1"`.. (memories) and `"Z1"`.. (zooms).
 
 Harmonics of a captured channel (FFT on the PC, needs numpy: `--extra gui`):
 `from scopemcp.harmonics import analyze_harmonics; analyze_harmonics(scope.get_waveform(1), n_harmonics=20)`
@@ -102,6 +122,7 @@ Tools: `list_instruments`, `connect_scope`, `disconnect_scope`, `scope_info`, `g
 `acquisition_control` (run/stop/single/force), `measure`, `measure_many`,
 `add_screen_measurement`, `get_screen_measurements`, `clear_screen_measurements`,
 `screenshot` (returns the image, optional save to file), `get_waveform` (optional CSV),
+`configure_math`, `get_math`, `get_math_waveform` (math traces F1..Fn),
 `save_setup` / `restore_setup` (file or slot), `raw_command`, `get_errors`.
 Several scopes can be open at once via the `name` argument.
 
@@ -122,7 +143,7 @@ src/scopemcp/
   base.py          the API (abstract Scope class)
   transport.py     VISA + raw socket
   factory.py       connect() + *IDN? auto-detect
-  drivers/         tektronix.py, lecroy.py, rigol.py, simulated.py
+  drivers/         tektronix.py, tektronix_tds3000.py, lecroy.py, rigol.py, simulated.py
   mcp_server.py    MCP tools
 tests/             driver tests with a scripted fake transport, MCP tests on the simulator
 ```
@@ -131,7 +152,7 @@ tests/             driver tests with a scripted fake transport, MCP tests on the
 
 The drivers are unit-tested against scripted replies (157 tests), **not yet against real
 instruments**. Tektronix command names were cross-checked against Tektronix's `tm_devices`
-command tables. LeCroy command names come partly from the MAUI automation manual and partly
+command tables; the TDS3000 commands come from its programmer manual (071-0381-03). LeCroy command names come partly from the MAUI automation manual and partly
 from memory; check these first on a real scope (use the XStream Browser on the scope):
 
 - `app.Measure.Px.ParamEngine` names (`Freq` vs `Frequency`, `PkPk`, `Duty`, `DeltaTimeAtLevel`, ...)

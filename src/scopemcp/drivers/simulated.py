@@ -1,7 +1,9 @@
 """In-memory scope for development and tests without hardware.
 
 Channel n carries a sine of (n * 1 kHz), amplitude n V, so measurements return
-predictable numbers. Resource string: ``sim://`` (optionally ``sim://8`` for 8 channels).
+predictable numbers. Math traces F1..F4 compute add / subtract / multiply / divide,
+negate, abs, square, sqrt, integral, derivative, average, reciprocal and rescale on
+those signals (no FFT). Resource string: ``sim://`` (optionally ``sim://8`` for 8 channels).
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import struct
 import zlib
 from typing import Optional
 
-from ..base import Scope, ScopeError
+from ..base import Scope, ScopeError, UnsupportedFeature
 from ..models import (
     MEASUREMENT_UNITS,
     AcquisitionConfig,
@@ -20,6 +22,8 @@ from ..models import (
     ChannelConfig,
     Coupling,
     ImageFormat,
+    MathConfig,
+    MathOperation,
     MeasurementResult,
     MeasurementType,
     RunState,
@@ -30,8 +34,16 @@ from ..models import (
     TriggerMode,
     TriggerSlope,
     TriggerType,
+    TWO_SOURCE_MATH,
     Waveform,
 )
+
+_MATH_SYMBOLS = {
+    MathOperation.ADD: "+",
+    MathOperation.SUBTRACT: "-",
+    MathOperation.MULTIPLY: "*",
+    MathOperation.DIVIDE: "/",
+}
 
 
 class _NullTransport:
@@ -75,6 +87,7 @@ def _tiny_png(width: int = 8, height: int = 8) -> bytes:
 
 class SimulatedScope(Scope):
     driver_name = "simulated"
+    math_slots = 4
 
     def __init__(self, resource: str = "sim://", channels: int = 4):
         self._channels_n = channels
@@ -116,6 +129,12 @@ class SimulatedScope(Scope):
         )
         self._state = RunState.RUN
         self._table: list[tuple[MeasurementType, int, Optional[int]]] = []
+        self._math = {
+            n: MathConfig(enabled=False, operation=MathOperation.ADD, source1="C1", source2="C2",
+                          label="", scale=1.0, offset=0.0, rescale_gain=1.0, rescale_offset=0.0,
+                          averages=16)
+            for n in range(1, self.math_slots + 1)
+        }
 
     # general
     def reset(self) -> None:
@@ -139,7 +158,7 @@ class SimulatedScope(Scope):
 
     # trigger
     def configure_trigger(self, config: TriggerConfig) -> None:
-        if config.source is not None:
+        if isinstance(config.source, int):
             self._check_channel(config.source)
         self._trig = _merge(self._trig, config)
         if config.mode == TriggerMode.SINGLE:
@@ -248,7 +267,96 @@ class SimulatedScope(Scope):
         x0 = -span * (self._tb.position or 50.0) / 100.0
         f, a = self._signal(channel)
         y = [a * math.sin(2 * math.pi * f * (x0 + i * dx)) for i in range(n)]
-        return Waveform(channel=channel, x0=x0, dx=dx, y=y)
+        return Waveform(channel=channel, x0=x0, dx=dx, y=y, source=f"C{channel}")
+
+    # math
+    def _math_source(self, name: str, slot: int) -> str:
+        t = name.strip().upper()
+        kind, num = t[:1], t[1:]
+        if kind not in ("C", "F") or not num.isdigit():
+            raise ScopeError(f"math source {name!r} must be C1..C{self.num_channels} or F1..F{self.math_slots}")
+        if kind == "C":
+            self._check_channel(int(num))
+        elif int(num) == slot or not 1 <= int(num) <= self.math_slots:
+            raise ScopeError(f"math source {t} not allowed for F{slot}")
+        return t
+
+    def configure_math(self, slot: int, config: MathConfig) -> None:
+        self._check_math_slot(slot)
+        if config.operation == MathOperation.FFT:
+            raise UnsupportedFeature("the simulator has no FFT math")
+        update = config.model_copy(update={"equation": None})
+        if config.source1 is not None:
+            update.source1 = self._math_source(config.source1, slot)
+        if config.source2 is not None:
+            update.source2 = self._math_source(config.source2, slot)
+        self._math[slot] = _merge(self._math[slot], update)
+
+    def get_math(self, slot: int) -> MathConfig:
+        self._check_math_slot(slot)
+        m = self._math[slot]
+        op = m.operation
+        if op in TWO_SOURCE_MATH:
+            eq = f"({m.source1}{_MATH_SYMBOLS[op]}{m.source2})"
+        else:
+            eq = f"{op.value}({m.source1})"
+        two = op in TWO_SOURCE_MATH
+        return m.model_copy(update={
+            "equation": eq,
+            "source2": m.source2 if two else None,
+            "rescale_gain": m.rescale_gain if op == MathOperation.RESCALE else None,
+            "rescale_offset": m.rescale_offset if op == MathOperation.RESCALE else None,
+            "averages": m.averages if op == MathOperation.AVERAGE else None,
+        })
+
+    def get_math_waveform(self, slot: int, max_points: Optional[int] = None) -> Waveform:
+        self._check_math_slot(slot)
+        if not self._math[slot].enabled:
+            raise ScopeError(f"F{slot} has no waveform data (is it enabled and acquired?)")
+        return self._compute_math(slot, max_points, depth=0)
+
+    def _compute_math(self, slot: int, max_points: Optional[int], depth: int) -> Waveform:
+        if depth > self.math_slots:
+            raise ScopeError("math traces reference each other in a loop")
+        m = self._math[slot]
+
+        def trace(name: str) -> Waveform:
+            if name.startswith("F"):
+                return self._compute_math(int(name[1:]), max_points, depth + 1)
+            return self.get_waveform(int(name[1:]), max_points=max_points)
+
+        a = trace(m.source1)
+        x, dx = a.y, a.dx
+        op = m.operation
+        if op in TWO_SOURCE_MATH:
+            b = trace(m.source2).y
+            fn = {
+                MathOperation.ADD: lambda u, v: u + v,
+                MathOperation.SUBTRACT: lambda u, v: u - v,
+                MathOperation.MULTIPLY: lambda u, v: u * v,
+                MathOperation.DIVIDE: lambda u, v: u / v if v else 0.0,  # 0 where source2 is 0
+            }[op]
+            y = [fn(u, v) for u, v in zip(x, b)]
+        elif op == MathOperation.INTEGRAL:
+            y, acc = [], 0.0
+            for v in x:
+                acc += v * dx
+                y.append(acc)
+        elif op == MathOperation.DERIVATIVE:
+            y = [(x[i + 1] - x[i]) / dx for i in range(len(x) - 1)] + ([0.0] if x else [])
+        else:
+            g, o = m.rescale_gain or 0.0, m.rescale_offset or 0.0
+            fn = {
+                MathOperation.NEGATE: lambda v: -v,
+                MathOperation.ABS: abs,
+                MathOperation.SQUARE: lambda v: v * v,
+                MathOperation.SQRT: lambda v: math.sqrt(v) if v > 0 else 0.0,
+                MathOperation.RECIPROCAL: lambda v: 1.0 / v if v else 0.0,
+                MathOperation.RESCALE: lambda v: g * v + o,
+                MathOperation.AVERAGE: lambda v: v,  # the simulated signal never changes
+            }[op]
+            y = [fn(v) for v in x]
+        return Waveform(channel=slot, x0=a.x0, dx=dx, y=y, source=f"F{slot}")
 
     # screenshots
     def screenshot(self, fmt: ImageFormat = ImageFormat.PNG) -> bytes:

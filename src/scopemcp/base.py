@@ -15,6 +15,7 @@ from .models import (
     AcquisitionConfig,
     ChannelConfig,
     ImageFormat,
+    MathConfig,
     MeasurementResult,
     MeasurementType,
     RunState,
@@ -202,6 +203,41 @@ class Scope(ABC):
 
     @abstractmethod
     def get_waveform(self, channel: int, max_points: Optional[int] = None) -> Waveform: ...
+
+    # ------------------------------------------------------------------ math traces
+
+    #: Number of math trace slots (F1..F<n>); 0 = the driver has no math support.
+    math_slots: int = 0
+
+    def _check_math_slot(self, slot: int) -> None:
+        if not self.math_slots:
+            raise UnsupportedFeature(f"math traces are not supported by the {self.driver_name} driver")
+        if not 1 <= slot <= self.math_slots:
+            raise ScopeError(f"math slot {slot} out of range 1..{self.math_slots}")
+
+    def configure_math(self, slot: int, config: MathConfig) -> None:
+        """Set up math trace F<slot>: apply every non-None field of ``config``."""
+        self._check_math_slot(slot)
+        raise UnsupportedFeature(f"math traces are not supported by the {self.driver_name} driver")
+
+    def get_math(self, slot: int) -> MathConfig:
+        """Read back the setup of math trace F<slot>."""
+        self._check_math_slot(slot)
+        raise UnsupportedFeature(f"math traces are not supported by the {self.driver_name} driver")
+
+    def get_math_waveform(self, slot: int, max_points: Optional[int] = None) -> Waveform:
+        """Samples of math trace F<slot> (it must be enabled)."""
+        self._check_math_slot(slot)
+        raise UnsupportedFeature(f"math traces are not supported by the {self.driver_name} driver")
+
+    def get_trace_waveform(self, source: str, max_points: Optional[int] = None) -> Waveform:
+        """Waveform by trace name: 'C1'.. (channel) or 'F1'.. (math trace)."""
+        name = source.strip().upper()
+        if name[:1] == "C" and name[1:].isdigit():
+            return self.get_waveform(int(name[1:]), max_points=max_points)
+        if name[:1] == "F" and name[1:].isdigit():
+            return self.get_math_waveform(int(name[1:]), max_points=max_points)
+        raise ScopeError(f"unknown trace {source!r} (use C1.. or F1..)")
 
     # ------------------------------------------------------------------ screenshots
 

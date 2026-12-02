@@ -84,6 +84,7 @@ from ..models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
     Waveform,
 )
@@ -314,6 +315,15 @@ def _value(resp: str) -> Optional[float]:
     if math.isnan(v) or abs(v) >= RIGOL_NO_VALUE * 0.999:
         return None
     return v
+
+
+#: TriggerSource -> :TRIGger:EDGe:SOURce per family (from the programming guides; not yet
+#: verified on hardware). DS1000Z: EXT only on the 2-channel models (checked in the driver).
+TRIGGER_SOURCES: dict[str, dict[TriggerSource, str]] = {
+    DS2000: {TriggerSource.LINE: "AC", TriggerSource.EXT: "EXT", TriggerSource.EXT5: "EXT5"},
+    DS1000Z: {TriggerSource.LINE: "AC", TriggerSource.EXT: "EXT"},
+    MSO5000: {TriggerSource.LINE: "ACLine"},
+}
 
 
 def _channel_from(resp: str) -> Optional[int]:
@@ -602,9 +612,39 @@ class RigolScope(Scope):
     def _current_trigger_type(self) -> Optional[TriggerType]:
         return _reverse(TRIGGER_TYPE_MAP, self._q(":TRIGger:MODE?"))
 
+    def _special_sources(self) -> dict[TriggerSource, str]:
+        sources = dict(TRIGGER_SOURCES[self.family])
+        if self.family == DS1000Z and self.num_channels > 2:
+            sources.pop(TriggerSource.EXT)  # the 4-channel DS1000Z has no EXT input
+        return sources
+
+    def _trigger_source_from(self, resp: str):
+        ch = _channel_from(resp)
+        if ch is not None:
+            return ch
+        r = resp.strip().upper()
+        for k, v in TRIGGER_SOURCES[self.family].items():
+            if r == v.upper() or (v.upper() == "ACLINE" and r == "ACL"):
+                return k
+        return None
+
     def configure_trigger(self, config: TriggerConfig) -> None:
-        if config.source is not None:
+        special = config.source is not None and not isinstance(config.source, int)
+        if config.source is not None and not special:
             self._check_channel(config.source)
+        if special:
+            sources = self._special_sources()
+            if config.source not in sources:
+                raise UnsupportedFeature(
+                    f"{self._model}: no {config.source.value} trigger source "
+                    f"(choices: channels, {', '.join(k.value for k in sources)})"
+                )
+            if config.source == TriggerSource.LINE and config.level is not None:
+                raise UnsupportedFeature("the line (AC mains) trigger has no level")
+            if config.type == TriggerType.PULSE_WIDTH or (
+                config.type is None and self._current_trigger_type() == TriggerType.PULSE_WIDTH
+            ):
+                raise UnsupportedFeature("line / ext trigger sources are supported for edge triggers only")
         if config.coupling is not None and config.coupling not in TRIGGER_COUPLING_MAP:
             raise UnsupportedFeature(
                 f"trigger coupling {config.coupling.value!r} not available "
@@ -631,7 +671,8 @@ class RigolScope(Scope):
             self._w(f":TRIGger:MODE {TRIGGER_TYPE_MAP[config.type]}")
         sub = ":TRIGger:PULSe" if pulse else ":TRIGger:EDGe"
         if config.source is not None:
-            self._w(f"{sub}:SOURce CHAN{config.source}")
+            value = self._special_sources()[config.source] if special else f"CHAN{config.source}"
+            self._w(f"{sub}:SOURce {value}")
         if config.level is not None:
             self._w(f"{sub}:LEVel {_fmt(config.level)}")
         if pulse and self.family == MSO5000:
@@ -684,8 +725,8 @@ class RigolScope(Scope):
         sub = ":TRIGger:PULSe" if pulse else ":TRIGger:EDGe"
         src = level = slope = cond = width = None
         if ttype is not None:
-            src = _channel_from(self._q(f"{sub}:SOURce?"))
-            level = _float(self._q(f"{sub}:LEVel?"))
+            src = self._trigger_source_from(self._q(f"{sub}:SOURce?"))
+            level = None if src == TriggerSource.LINE else _float(self._q(f"{sub}:LEVel?"))
             if pulse:
                 slope, cond = self._pulse_when()
                 if cond is not None:

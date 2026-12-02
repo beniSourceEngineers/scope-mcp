@@ -2,9 +2,10 @@
 
 Tabs on the left:
     Channels   C1..C4: on/off, label, V/div, offset, coupling/termination, BW limit, probe, invert
-    Trigger    type, source, level, slope, coupling, mode, holdoff, pulse width + timebase,
+    Trigger    type, source (C1..C4, Line = mains, Ext), level, slope, coupling, mode, holdoff, pulse width + timebase,
                Run / Stop / Single / Force
-    Harmonics  FFT of a channel: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
+    Math       F1..F8: A+B, A-B, A*B, A/B, -A, |A|, integral, derivative, average, rescale, FFT ...
+    Harmonics  FFT of a channel or math trace: fundamental, THD, H1..Hn (V rms, %, dBc), spectrum, CSV export
 Right side:  "Get image" pulls the current screen (JPG by default) and shows it right away.
              Optional auto-refresh and auto-save to ./out.
 
@@ -38,6 +39,7 @@ from typing import Callable, Optional
 import dearpygui.dearpygui as dpg
 
 import harmonics_panel  # examples/harmonics_panel.py
+import math_panel  # examples/math_panel.py
 
 from scopemcp import connect
 from scopemcp.base import Scope
@@ -52,11 +54,13 @@ from scopemcp.models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
 )
 
 DEFAULT_RESOURCE = sys.argv[1] if len(sys.argv) > 1 else "TCPIP0::192.168.1.60::inst0::INSTR"
 CHANNELS = 4
+MATH_SLOTS = 8  # F1..F8
 OUT = Path("out")
 
 # GUI labels -> API values -------------------------------------------------------------
@@ -71,6 +75,8 @@ COUPLINGS = {  # MAUI folds the termination into the coupling setting
     "AC (probe)": (Coupling.AC, None),
 }
 BW_LIMITS = {"Full (350 MHz)": 0.0, "200 MHz": 200e6, "20 MHz": 20e6}  # HDO6000 choices
+TRIG_SOURCES = {**{f"C{c}": c for c in range(1, CHANNELS + 1)},
+                "Line": TriggerSource.LINE, "Ext": TriggerSource.EXT}
 TRIG_TYPES = {"Edge": TriggerType.EDGE, "Width": TriggerType.PULSE_WIDTH}
 SLOPES = {"Rising": TriggerSlope.RISING, "Falling": TriggerSlope.FALLING, "Either": TriggerSlope.EITHER}
 TRIG_COUPLINGS = {
@@ -211,6 +217,7 @@ def read_all() -> None:
     for ch in range(1, CHANNELS + 1):
         read_channel(ch)
     read_trigger()
+    read_math()
 
 
 # Channels -----------------------------------------------------------------------------
@@ -289,13 +296,15 @@ def _channel_theme(ch: int) -> int:
 
 # Trigger + timebase -------------------------------------------------------------------
 def apply_trigger() -> None:
+    source = TRIG_SOURCES[dpg.get_value("t_source")]
+    line = source == TriggerSource.LINE  # mains: edge only, no level / coupling
     try:
         cfg = TriggerConfig(
             type=TRIG_TYPES[dpg.get_value("t_type")],
-            source=int(dpg.get_value("t_source")[1:]),
-            level=parse_si(dpg.get_value("t_level")),
+            source=source,
+            level=None if line else parse_si(dpg.get_value("t_level")),
             slope=SLOPES[dpg.get_value("t_slope")],
-            coupling=TRIG_COUPLINGS[dpg.get_value("t_coupling")],
+            coupling=None if line else TRIG_COUPLINGS[dpg.get_value("t_coupling")],
             holdoff=parse_si(dpg.get_value("t_holdoff")),
             mode=TRIG_MODES[dpg.get_value("t_mode")],
         )
@@ -327,7 +336,7 @@ def read_trigger() -> None:
         if trg.type is not None:
             dpg.set_value("t_type", _key_for(TRIG_TYPES, trg.type, "Edge"))
         if trg.source is not None:
-            dpg.set_value("t_source", f"C{trg.source}")
+            dpg.set_value("t_source", _key_for(TRIG_SOURCES, trg.source, "C1"))
         dpg.set_value("t_level", fmt_si(trg.level))
         if trg.slope is not None:
             dpg.set_value("t_slope", _key_for(SLOPES, trg.slope, "Rising"))
@@ -347,8 +356,12 @@ def read_trigger() -> None:
 
 
 def _show_width_fields(*_) -> None:
-    show = dpg.get_value("t_type") == "Width"
-    dpg.configure_item("t_width_group", show=show)
+    line = dpg.get_value("t_source") == "Line"
+    if line:
+        dpg.set_value("t_type", "Edge")  # the line trigger is an edge trigger only
+    dpg.configure_item("t_width_group", show=dpg.get_value("t_type") == "Width")
+    dpg.configure_item("t_level", show=not line)
+    dpg.configure_item("t_coupling", show=not line)
 
 
 def run_control(what: str) -> None:
@@ -364,8 +377,8 @@ def run_control(what: str) -> None:
 def build_trigger() -> None:
     dpg.add_combo(list(TRIG_TYPES), label="Type", tag="t_type", default_value="Edge",
                   width=140, callback=_show_width_fields)
-    dpg.add_combo([f"C{c}" for c in range(1, CHANNELS + 1)], label="Source", tag="t_source",
-                  default_value="C1", width=140)
+    dpg.add_combo(list(TRIG_SOURCES), label="Source", tag="t_source",
+                  default_value="C1", width=140, callback=_show_width_fields)
     dpg.add_input_text(label="Level [V]", tag="t_level", width=140, hint="e.g. 1.65")
     dpg.add_combo(list(SLOPES), label="Slope", tag="t_slope", default_value="Rising", width=140)
     dpg.add_combo(list(TRIG_COUPLINGS), label="Coupling", tag="t_coupling",
@@ -389,6 +402,10 @@ def build_trigger() -> None:
         for what in ("Run", "Stop", "Single", "Force"):
             dpg.add_button(label=what, width=64, callback=lambda s, a, u: run_control(u),
                            user_data=what)
+
+
+def read_math() -> None:
+    """Replaced by the Math tab's reader in build_gui()."""
 
 
 # Screen image -------------------------------------------------------------------------
@@ -469,6 +486,7 @@ def auto_refresh_tick() -> None:
 
 # Layout -------------------------------------------------------------------------------
 def build_gui() -> None:
+    global read_math
     dpg.create_context()
     dpg.create_viewport(title="LeCroy HDO6034 - scopemcp", width=1500, height=900)
 
@@ -491,8 +509,12 @@ def build_gui() -> None:
                             build_channel(ch)
                     with dpg.tab(label="Trigger"):
                         build_trigger()
+                    with dpg.tab(label="Math"):
+                        read_math = math_panel.build(worker.submit, need_scope, set_status,
+                                                     CHANNELS, MATH_SLOTS, parse_si, fmt_si)
                     with dpg.tab(label="Harmonics"):
-                        harmonics_panel.build(worker.submit, need_scope, set_status, CHANNELS, OUT)
+                        harmonics_panel.build(worker.submit, need_scope, set_status, CHANNELS, OUT,
+                                              math_slots=MATH_SLOTS)
 
             with dpg.child_window(height=-28, tag="img_panel"):
                 with dpg.group(horizontal=True):

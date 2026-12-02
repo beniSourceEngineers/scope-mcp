@@ -11,7 +11,7 @@ A handful of classic (legacy) remote commands are used where the automation mode
 has no good equivalent or where binary data is involved:
 
 * ``COMM_HEADER OFF``      replies without command headers (sent in ``__init__``)
-* ``CFMT`` / ``CORD`` / ``WFSU`` / ``Cx:WF? ALL``    binary waveform transfer
+* ``CFMT`` / ``CORD`` / ``WFSU`` / ``Cx:WF? ALL``    binary waveform transfer (``Fx:WF? ALL`` for math)
 * ``HCSU`` / ``SCDP``      screen dump
 * ``PNSU?`` / ``PNSU``     panel setup blob,  ``*SAV`` / ``*RCL`` internal slots
 * ``FRTR``                 force trigger,  ``INR?`` new-acquisition flag
@@ -36,6 +36,8 @@ from ..models import (
     ChannelConfig,
     Coupling,
     ImageFormat,
+    MathConfig,
+    MathOperation,
     MeasurementResult,
     MeasurementType,
     PulseCondition,
@@ -46,7 +48,9 @@ from ..models import (
     TriggerCoupling,
     TriggerMode,
     TriggerSlope,
+    TriggerSource,
     TriggerType,
+    TWO_SOURCE_MATH,
     Waveform,
 )
 from ..transport import Transport, parse_ieee_block
@@ -116,6 +120,17 @@ TRIGGER_SLOPES: dict[TriggerSlope, str] = {
     TriggerSlope.FALLING: "Negative",
     TriggerSlope.EITHER: "Either",
 }
+
+#: TriggerSource -> app.Acquisition.Trigger.Source. An HDO6034 (MAUI 11.6) offers
+#: C1..C4, Ext, Line (Trigger.Source.Range); the Ext/10 name is unverified, so every
+#: non-channel source is checked against Source.Range before it is set.
+TRIGGER_SOURCES: dict[TriggerSource, str] = {
+    TriggerSource.LINE: "Line",
+    TriggerSource.EXT: "Ext",
+    TriggerSource.EXT10: "ExtDivide10",
+}
+TRIGGER_SOURCES_REVERSE: dict[str, TriggerSource] = {v.upper(): k for k, v in TRIGGER_SOURCES.items()}
+TRIGGER_SOURCES_REVERSE["EXT10"] = TriggerSource.EXT10
 
 #: app.Acquisition.Trigger.<src>.Coupling. Noise reject is not a coupling on MAUI.
 TRIGGER_COUPLINGS: dict[TriggerCoupling, str] = {
@@ -193,6 +208,36 @@ INVALID_STATUS_WORDS = (
     "no data", "invalid", "not available", "insufficient", "no valid",
     "not enough", "cannot", "no edge", "no pulse", "no period", "undefined",
 )
+
+#: MathOperation -> app.Math.Fx.Operator1 (MathMode "OneOperator"). These are the names of
+#: Operator1.Range; a few read back under an internal name (see MATH_OPERATORS_REVERSE).
+#: Checked on an HDO6034 (MAUI 11.6).
+MATH_OPERATORS: dict[MathOperation, str] = {
+    MathOperation.ADD: "Sum",
+    MathOperation.SUBTRACT: "Difference",
+    MathOperation.MULTIPLY: "Product",
+    MathOperation.DIVIDE: "Ratio",
+    MathOperation.NEGATE: "Invert",
+    MathOperation.ABS: "Absolute",  # reads back as "AbsoluteValue"
+    MathOperation.SQUARE: "Square",
+    MathOperation.SQRT: "Square root",  # reads back as "SquareRoot"
+    MathOperation.INTEGRAL: "Integral",
+    MathOperation.DERIVATIVE: "Derivative",
+    MathOperation.AVERAGE: "Average",
+    MathOperation.RECIPROCAL: "Reciprocal",
+    MathOperation.RESCALE: "Rescale",
+    MathOperation.FFT: "FFT",
+}
+MATH_OPERATORS_REVERSE: dict[str, MathOperation] = {
+    v.upper(): k for k, v in MATH_OPERATORS.items()
+}
+MATH_OPERATORS_REVERSE.update(
+    {"ABSOLUTEVALUE": MathOperation.ABS, "SQUAREROOT": MathOperation.SQRT}
+)
+#: app.Math.Fx.MathMode for a single operator (Range shows it as "single").
+MATH_MODE_SINGLE = "OneOperator"
+#: Trace names accepted as math sources: channels, math, memories, zooms.
+_MATH_SOURCE = re.compile(r"([CFMZ])(\d+)")
 
 #: ImageFormat -> HCSU DEV,<device>
 SCREENSHOT_FORMATS: dict[ImageFormat, str] = {
@@ -406,6 +451,8 @@ class LeCroyScope(Scope):
 
     #: Parameter slots P1..P<measure_slots>. Most MAUI scopes have 8 (WaveSurfer 3000z: 6).
     measure_slots: int = 8
+    #: Math traces F1..F<math_slots> (HDO6000 / WaveRunner: 8).
+    math_slots: int = 8
 
     def __init__(
         self, transport: Transport, idn: Optional[str] = None, io_timeout: Optional[float] = None
@@ -608,28 +655,53 @@ class LeCroyScope(Scope):
     def _trigger_source_name(self) -> str:
         return self._get("Acquisition.Trigger.Source") or "C1"
 
+    def _trigger_source_value(self, source) -> str:
+        """API trigger source -> app.Acquisition.Trigger.Source value."""
+        if isinstance(source, int):
+            self._check_channel(source)
+            return self._src(source)
+        name = TRIGGER_SOURCES.get(source)
+        if name is not None:
+            allowed = {v.strip().upper() for v in self._get("Acquisition.Trigger.Source.Range").split(",")}
+            if name.upper() in allowed:
+                return name
+        raise UnsupportedFeature(
+            f"this scope has no {source.value} trigger source "
+            f"(available: {self._get('Acquisition.Trigger.Source.Range')})"
+        )
+
     def configure_trigger(self, config: TriggerConfig) -> None:
         trg = "Acquisition.Trigger"
-        if config.source is not None:
-            self._check_channel(config.source)
+        new_src = self._trigger_source_value(config.source) if config.source is not None else None
         if config.coupling == TriggerCoupling.NOISE_REJECT:
             raise UnsupportedFeature(
                 "LeCroy MAUI has no noise-reject trigger coupling (use HFREJ/LFREJ or hysteresis)"
             )
-        if config.type is not None:
-            self._set(f"{trg}.Type", TRIGGER_TYPES[config.type])
-        if config.source is not None:
-            src = self._src(config.source)
-            self._set(f"{trg}.Source", src)
+        if new_src is not None:
+            src = new_src
         elif any(v is not None for v in (config.level, config.slope, config.coupling)):
             src = self._trigger_source_name()
         else:
             src = None
+        line = src is not None and src.upper() == "LINE"
+        if line:
+            if config.level is not None:
+                raise UnsupportedFeature("the line (mains) trigger has no level")
+            if config.coupling not in (None, TriggerCoupling.DC):
+                raise UnsupportedFeature("the line (mains) trigger coupling is fixed to DC")
+            if config.type not in (None, TriggerType.EDGE):
+                raise UnsupportedFeature("the line (mains) trigger is an edge trigger only")
+        if config.type is not None:
+            self._set(f"{trg}.Type", TRIGGER_TYPES[config.type])
+        elif line and new_src is not None:
+            self._set(f"{trg}.Type", TRIGGER_TYPES[TriggerType.EDGE])
+        if new_src is not None:
+            self._set(f"{trg}.Source", new_src)
         if config.level is not None:
             self._set(f"{trg}.{src}.Level", float(config.level))
         if config.slope is not None:
             self._set(f"{trg}.{src}.Slope", TRIGGER_SLOPES[config.slope])
-        if config.coupling is not None:
+        if config.coupling is not None and not line:
             self._set(f"{trg}.{src}.Coupling", TRIGGER_COUPLINGS[config.coupling])
         if config.holdoff is not None:
             if config.holdoff == 0:
@@ -658,9 +730,14 @@ class LeCroyScope(Scope):
         trg = "Acquisition.Trigger"
         ttype = TRIGGER_TYPES_REVERSE.get(self._get(f"{trg}.Type").upper())
         src_name = self._trigger_source_name()
-        # only analog channels and Ext have per-source Level/Slope/Coupling (not Line)
+        # analog channels and Ext have per-source Level/Slope/Coupling; Line only a Slope
+        line = src_name.upper() == "LINE"
         has_src_obj = _channel_from_source(src_name) is not None or src_name.upper().startswith("EXT")
         slope = coupling = level = None
+        if line:
+            slope = {v.upper(): k for k, v in TRIGGER_SLOPES.items()}.get(
+                self._get(f"{trg}.Line.Slope").upper()
+            )
         if has_src_obj:
             slope = {v.upper(): k for k, v in TRIGGER_SLOPES.items()}.get(
                 self._get(f"{trg}.{src_name}.Slope").upper()
@@ -689,7 +766,7 @@ class LeCroyScope(Scope):
                 width = self._get_float(f"{trg}.Width.{limit}")
         return TriggerConfig(
             type=ttype,
-            source=_channel_from_source(src_name),
+            source=_channel_from_source(src_name) or TRIGGER_SOURCES_REVERSE.get(src_name.upper()),
             level=level,
             slope=slope,
             coupling=coupling,
@@ -947,6 +1024,10 @@ class LeCroyScope(Scope):
 
     def get_waveform(self, channel: int, max_points: Optional[int] = None) -> Waveform:
         self._check_channel(channel)
+        return self._read_trace(f"C{channel}", channel, max_points)
+
+    def _read_trace(self, trace: str, number: int, max_points: Optional[int]) -> Waveform:
+        """Binary transfer of trace ``trace`` ("C1", "F2", ...)."""
         self.transport.write("COMM_FORMAT DEF9,WORD,BIN")
         self.transport.write("COMM_ORDER LO")
         sparsing = 0
@@ -957,10 +1038,10 @@ class LeCroyScope(Scope):
             self.transport.write(f"WAVEFORM_SETUP SP,{sparsing},NP,{max_points},FP,0,SN,0")
         else:
             self.transport.write("WAVEFORM_SETUP SP,0,NP,0,FP,0,SN,0")
-        block = self.transport.query_binary(f"C{channel}:WAVEFORM? ALL")
+        block = self.transport.query_binary(f"{trace}:WAVEFORM? ALL")
         wd = parse_wavedesc(block)
         if not wd["raw"]:
-            raise ScopeError(f"channel {channel} has no waveform data (is it enabled and acquired?)")
+            raise ScopeError(f"{trace} has no waveform data (is it enabled and acquired?)")
         gain, off = wd["vertical_gain"], wd["vertical_offset"]
         y = [gain * r - off for r in wd["raw"]]
         if max_points:
@@ -970,13 +1051,106 @@ class LeCroyScope(Scope):
             # sparsed transfers keep the acquisition's HORIZ_INTERVAL in the descriptor
             dx *= wd["sparsing_factor"]
         return Waveform(
-            channel=channel,
+            channel=number,
             x0=wd["horiz_offset"],
             dx=dx,
             y=y,
             unit_x=wd["horunit"] or "s",
             unit_y=wd["vertunit"] or "V",
+            source=trace,
         )
+
+    # ------------------------------------------------------------------ math traces
+
+    def _math_source(self, name: str, slot: int) -> str:
+        m = _MATH_SOURCE.fullmatch(name.strip().upper())
+        if not m:
+            raise ScopeError(f"math source {name!r} is not a trace name like C1, F2, M1 or Z1")
+        kind, n = m.group(1), int(m.group(2))
+        if kind == "C":
+            self._check_channel(n)
+        elif kind == "F":
+            if not 1 <= n <= self.math_slots:
+                raise ScopeError(f"math trace F{n} out of range F1..F{self.math_slots}")
+            if n == slot:
+                raise ScopeError(f"F{slot} cannot use itself as a source")
+        return f"{kind}{n}"
+
+    def _math_operation(self, f: str) -> Optional[MathOperation]:
+        if self._get(f"{f}.MathMode").upper() != MATH_MODE_SINGLE.upper():
+            return None  # dual operator / graphing / web edit: not representable
+        return MATH_OPERATORS_REVERSE.get(self._get(f"{f}.Operator1").upper())
+
+    def configure_math(self, slot: int, config: MathConfig) -> None:
+        self._check_math_slot(slot)
+        f = f"Math.F{slot}"
+        op = config.operation
+        if op is not None and op not in MATH_OPERATORS:
+            raise UnsupportedFeature(f"math operation {op.value} not supported on LeCroy")
+        src1 = self._math_source(config.source1, slot) if config.source1 is not None else None
+        src2 = self._math_source(config.source2, slot) if config.source2 is not None else None
+        if op in TWO_SOURCE_MATH and src2 is None:
+            if not _MATH_SOURCE.fullmatch(self._get(f"{f}.Source2").upper()):
+                raise ScopeError(f"{op.value} needs source2")
+        rescale = config.rescale_gain is not None or config.rescale_offset is not None
+        effective = op
+        if op is None and (config.averages is not None or rescale):
+            effective = self._math_operation(f)
+        if config.averages is not None and effective != MathOperation.AVERAGE:
+            raise ScopeError("averages only applies to operation=average")
+        if rescale and effective != MathOperation.RESCALE:
+            raise ScopeError("rescale_gain / rescale_offset only apply to operation=rescale")
+
+        if op is not None:
+            self._set(f"{f}.MathMode", MATH_MODE_SINGLE)
+        if src1 is not None:
+            self._set(f"{f}.Source1", src1)
+        if src2 is not None:
+            self._set(f"{f}.Source2", src2)
+        if op is not None:
+            self._set(f"{f}.Operator1", MATH_OPERATORS[op])
+        if config.averages is not None:
+            self._set(f"{f}.Operator1Setup.Sweeps", int(config.averages))
+        if config.rescale_gain is not None:
+            self._set(f"{f}.Operator1Setup.Multiplier", float(config.rescale_gain))
+        if config.rescale_offset is not None:
+            self._set(f"{f}.Operator1Setup.Adder", float(config.rescale_offset))
+        if config.label is not None:
+            self._set(f"{f}.LabelsText", config.label)
+            self._set(f"{f}.ViewLabels", bool(config.label))
+        if config.scale is not None or config.offset is not None:
+            self._set(f"{f}.Zoom.VariableVerZoom", True)  # any scale, not only 1-2-5 steps
+        if config.scale is not None:
+            self._set(f"{f}.Zoom.VerScale", float(config.scale))
+        if config.offset is not None:
+            self._set(f"{f}.Zoom.VerCenter", float(config.offset))
+        if config.enabled is not None:
+            self._set(f"{f}.View", config.enabled)  # last: the trace is complete when shown
+
+    def get_math(self, slot: int) -> MathConfig:
+        self._check_math_slot(slot)
+        f = f"Math.F{slot}"
+        op = self._math_operation(f)
+        src2 = self._get(f"{f}.Source2") if op in TWO_SOURCE_MATH else None
+        rescale = op == MathOperation.RESCALE
+        sweeps = self._get_float(f"{f}.Operator1Setup.Sweeps") if op == MathOperation.AVERAGE else None
+        return MathConfig(
+            enabled=self._get_bool(f"{f}.View"),
+            operation=op,
+            source1=self._get(f"{f}.Source1") or None,
+            source2=src2 or None,
+            label=self._get(f"{f}.LabelsText"),
+            scale=self._get_float(f"{f}.Zoom.VerScale") or None,
+            offset=self._get_float(f"{f}.Zoom.VerCenter"),
+            rescale_gain=self._get_float(f"{f}.Operator1Setup.Multiplier") if rescale else None,
+            rescale_offset=self._get_float(f"{f}.Operator1Setup.Adder") if rescale else None,
+            averages=int(sweeps) if sweeps else None,
+            equation=self._get(f"{f}.Equation") or None,
+        )
+
+    def get_math_waveform(self, slot: int, max_points: Optional[int] = None) -> Waveform:
+        self._check_math_slot(slot)
+        return self._read_trace(f"F{slot}", slot, max_points)
 
     # ------------------------------------------------------------------ screenshots
 
