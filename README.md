@@ -12,22 +12,99 @@ Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over L
 `http://<ip>` (the scope's e*Scope web interface; works when the firmware has no VXI-11 server)
 or `TCPIP0::<ip>::inst0::INSTR` where VXI-11 exists.
 
-## Setup (uv)
+## Quick start: from clone to a running scope
 
-The project is managed with [uv](https://docs.astral.sh/uv/). uv picks the Python version
-from `.python-version` and installs everything into a local `.venv`; nothing goes into your
-system Python.
+Everything runs through [uv](https://docs.astral.sh/uv/). uv downloads a matching Python
+(3.10 or newer) if needed and puts all packages into a local `.venv` in this folder. Nothing
+is installed into your system Python, and you never activate a venv by hand: prefix commands
+with `uv run`.
 
-```bash
-uv sync                          # create .venv with all dependencies from uv.lock (incl. pytest)
-uv sync --extra pyvisa-py        # + pure-Python VISA backend, if no NI-VISA / Keysight IO / TekVISA is installed
-uv sync --extra usb              # + USB-TMC via pyvisa-py (needs libusb; on Windows a vendor VISA is easier)
-uv sync --extra gui              # + DearPyGui, for the GUI examples (LeCroy HDO6034, Tektronix TDS3044B)
-uv run pytest                    # run the tests
+### 1. Install uv (once per PC)
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-After changing dependencies: `uv add <package>` (or `uv add --dev <package>`), which updates
-`pyproject.toml` and `uv.lock`. Commit both.
+Linux / macOS: `curl -LsSf https://astral.sh/uv/install.sh | sh`. Open a new terminal
+afterwards and check with `uv --version`.
+
+### 2. Clone and install
+
+```powershell
+git clone https://github.com/beniSourceEngineers/scope-mcp.git
+cd scope-mcp
+uv sync --extra gui --extra pyvisa-py
+```
+
+That one `uv sync` gives you everything: the library, the MCP server, the GUI examples
+(DearPyGui + numpy), a pure-Python VISA backend for LAN/VXI-11 (no NI-VISA needed) and pytest.
+Run it again after every `git pull`.
+
+| Extra | Adds | Needed for |
+|---|---|---|
+| `gui` | DearPyGui, numpy | GUI examples, harmonics analysis |
+| `pyvisa-py` | pure-Python VISA | `TCPIP0::...::INSTR` (VXI-11) and `::SOCKET` resources without a vendor VISA |
+| `usb` | pyvisa-py + pyusb + libusb | USB-TMC without a vendor VISA (on Windows a vendor VISA is easier) |
+
+### 3. Check the install, no scope needed
+
+```powershell
+uv run pytest                                                  # ~260 tests, a few seconds
+uv run python examples/lecroy_hdo6034_gui.py sim://            # GUI against the built-in simulator
+```
+
+### 4. Connect your scope
+
+Put the scope on the same network as the PC, then use one of these resource strings:
+
+| Scope | Resource | Scope-side setting |
+|---|---|---|
+| Tektronix TDS3044B / TDS3000 | `http://<ip>` | Utility > System: I/O > Ethernet Network Settings ([details](#tektronix-tds3044b-tds3000--tds3000b--tds3000c)) |
+| Tektronix 2/3/4/5/6 Series, MSO/DPO, MDO | `TCPIP0::<ip>::inst0::INSTR` or `<ip>:4000` | LAN enabled |
+| Teledyne LeCroy (MAUI) | `TCPIP0::<ip>::inst0::INSTR` | Utilities > Remote > "LXI (VXI-11)" |
+| Rigol | `<ip>:5555` or `TCPIP0::<ip>::inst0::INSTR` | LAN enabled |
+| any, over USB | `USB0::...::INSTR` | list them with `uv run python -c "from scopemcp import list_resources; print(list_resources())"` |
+
+Quick connection test (prints model, channel 1 and the error queue):
+
+```powershell
+uv run python -c "from scopemcp import connect; s=connect('http://192.168.177.123'); print(s.info()); print(s.get_channel(1)); print(s.get_errors())"
+```
+
+### 5. Start what you need
+
+| What | Command |
+|---|---|
+| GUI, Tektronix TDS3044B | `uv run python examples/tektronix_tds3044b_gui.py http://192.168.177.123` |
+| GUI, LeCroy HDO6034 | `uv run python examples/lecroy_hdo6034_gui.py "TCPIP0::<ip>::inst0::INSTR"` |
+| Script example, Rigol DS2072 | `uv run python examples/rigol_ds2072.py <ip>:5555` |
+| Your own script | `uv run python my_script.py` (see [Python API](#python-api)) |
+| MCP server (for Claude) | `uv run scopemcp --connect "http://192.168.177.123"` (see [MCP server](#mcp-server)) |
+
+Every example also takes `sim://` instead of a real scope. The GUIs connect at start when a
+resource is given; otherwise type it into the field at the top and press Connect.
+
+To use the scope from Claude Code, run this once in the repo folder, then ask Claude e.g.
+"take a screenshot of the scope":
+
+```powershell
+claude mcp add scope -- uv run --directory "D:\git\scope-mcp" scopemcp --connect "http://192.168.177.123"
+```
+
+(Use your own clone path and scope address. For Claude Desktop see [MCP server](#mcp-server).)
+
+### Updating and developing
+
+```powershell
+git pull
+uv sync --extra gui --extra pyvisa-py      # picks up new or changed dependencies
+uv run pytest
+```
+
+To add a dependency: `uv add <package>` (or `uv add --dev <package>`). It updates
+`pyproject.toml` and `uv.lock`; commit both.
 
 ## Python API
 
