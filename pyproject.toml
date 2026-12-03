@@ -1,9 +1,30 @@
 [project]
-name = "scopemcp"
+# PyPI distribution name ("scopemcp" is too close to the existing "scope-mcp" on PyPI).
+# The import package and the command stay "scopemcp".
+name = "oscilloscope-mcp"
 version = "0.1.0"
 description = "One API and MCP server for Tektronix, LeCroy, Rigol and other oscilloscopes"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Benjamin Rupp" }]
+keywords = ["oscilloscope", "mcp", "model-context-protocol", "pyvisa", "scpi", "tektronix", "lecroy", "rigol", "test-and-measurement"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Hardware",
+    "Typing :: Typed",
+]
 dependencies = [
     "pydantic>=2",
     "pyvisa>=1.13",
@@ -20,6 +41,11 @@ gui = [
     "numpy>=2.2.6",
 ]
 
+[project.urls]
+Homepage = "https://github.com/beniSourceEngineers/scope-mcp"
+Source = "https://github.com/beniSourceEngineers/scope-mcp"
+Issues = "https://github.com/beniSourceEngineers/scope-mcp/issues"
+
 [project.scripts]
 scopemcp = "scopemcp.mcp_server:main"
 
@@ -27,8 +53,11 @@ scopemcp = "scopemcp.mcp_server:main"
 dev = ["pytest>=8"]
 
 [build-system]
-requires = ["uv_build>=0.8,<0.12"]
+requires = ["uv_build>=0.8,<0.14"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "scopemcp"
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]

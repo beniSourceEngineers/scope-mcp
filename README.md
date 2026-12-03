@@ -12,6 +12,18 @@ Connections: USB (USB-TMC), Ethernet (VXI-11, HiSLIP, raw socket). LeCroy over L
 `http://<ip>` (the scope's e*Scope web interface; works when the firmware has no VXI-11 server)
 or `TCPIP0::<ip>::inst0::INSTR` where VXI-11 exists.
 
+## Install from PyPI
+
+Once released, the package is on PyPI as `oscilloscope-mcp` (import name and command: `scopemcp`):
+
+```powershell
+uv tool install oscilloscope-mcp      # just the `scopemcp` MCP server command
+uv add oscilloscope-mcp               # as a dependency of your own uv project
+```
+
+`pip install oscilloscope-mcp` works too. Extras: `[pyvisa-py]`, `[usb]`, `[gui]`.
+Maintainers: see [RELEASING.md](RELEASING.md).
+
 ## Quick start: from clone to a running scope
 
 Everything runs through [uv](https://docs.astral.sh/uv/). uv downloads a matching Python
